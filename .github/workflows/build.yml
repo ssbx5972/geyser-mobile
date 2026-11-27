@@ -99,13 +99,15 @@ jobs:
       - name: Build APK
         if: steps.upstream.outputs.changed == 'true'
         env:
+          MS_CLIENT_ID: ${{ secrets.MS_CLIENT_ID }}
           GEYSER_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           GEYSER_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           GEYSER_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           set -euo pipefail
           SHORT=$(echo "${{ steps.upstream.outputs.sha }}" | cut -c1-7)
-          ./gradlew :app:assembleRelease --no-daemon -PversionNameOverride="$SHORT"
+          ./gradlew :app:assembleRelease --no-daemon -PversionNameOverride="$SHORT" \
+            -PmsClientId="${MS_CLIENT_ID:-}"
           mkdir -p out
           cp app/build/outputs/apk/release/app-release.apk "out/geyser-mobile-$SHORT.apk"
           ls -lh out
