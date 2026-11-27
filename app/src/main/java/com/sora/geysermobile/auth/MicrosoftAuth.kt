@@ -103,6 +103,38 @@ object MicrosoftAuth {
         )
     }
 
+    /**
+     * Renews a Minecraft token from the stored Microsoft refresh token, so the player does not have to repeat the
+     * device code flow every day (Minecraft tokens live 24 hours).
+     */
+    suspend fun refresh(clientId: String, account: Account): Account = withContext(Dispatchers.IO) {
+        val refreshToken = account.refreshToken ?: throw IOException("没有可用的刷新令牌，请重新登录")
+        val body = FormBody.Builder()
+            .add("grant_type", "refresh_token")
+            .add("client_id", clientId)
+            .add("refresh_token", refreshToken)
+            .build()
+        val oauth = try {
+            post(TOKEN_URL, body)
+        } catch (e: PendingException) {
+            throw IOException("登录状态已失效（${e.errorCode}），请重新登录", e)
+        }
+        val msToken = oauth.get("access_token")?.asString ?: throw IOException("刷新响应里没有 access_token")
+        val newRefresh = oauth.get("refresh_token")?.takeIf { !it.isJsonNull }?.asString ?: refreshToken
+
+        val (xstsToken, userHash) = xboxChain(msToken)
+        val (accessToken, expiresIn) = minecraftToken(xstsToken, userHash)
+        val profile = minecraftProfile(accessToken)
+
+        account.copy(
+            name = profile.get("name").asString,
+            uuid = profile.get("id").asString,
+            accessToken = accessToken,
+            refreshToken = newRefresh,
+            expiresAt = System.currentTimeMillis() + expiresIn * 1000L,
+        )
+    }
+
     /** Xbox Live token, then an XSTS token authorised for Minecraft. */
     private fun xboxChain(msAccessToken: String): Pair<String, String> {
         val xbl = JsonObject().apply {
@@ -145,7 +177,9 @@ object MicrosoftAuth {
         val response = try {
             postJson("https://api.minecraftservices.com/authentication/login_with_xbox", body)
         } catch (e: HttpError) {
-            throw IOException("该微软账号无法登录 Minecraft，请确认已购买 Java 版", e)
+            // Every failure used to be reported as "this account has no Java Edition", which hides the real
+            // cause (rate limiting, a stale token, an account issue). Say what actually came back.
+            throw IOException(describe("登录 Xbox", e), e)
         }
         return response.get("access_token").asString to (response.get("expires_in")?.asLong ?: 86_400L)
     }
@@ -158,10 +192,28 @@ object MicrosoftAuth {
         client.newCall(request).execute().use { response ->
             val text = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
-                throw IOException("该微软账号没有 Java 版 Minecraft")
+                throw IOException(
+                    if (response.code == 404) {
+                        "该微软账号没有 Minecraft Java 版（Xbox 档案里没有游戏数据）"
+                    } else {
+                        "读取 Minecraft 档案失败（HTTP ${response.code}）：${text.take(200)}"
+                    }
+                )
             }
             return JsonParser.parseString(text).asJsonObject
         }
+    }
+
+    private fun describe(step: String, error: HttpError): String {
+        val detail = runCatching {
+            val json = JsonParser.parseString(error.body).asJsonObject
+            listOfNotNull(
+                json.get("errorMessage")?.takeIf { !it.isJsonNull }?.asString,
+                json.get("error")?.takeIf { !it.isJsonNull }?.asString,
+            ).joinToString(" / ")
+        }.getOrDefault("")
+        val suffix = detail.ifBlank { error.body.take(160) }
+        return "$step 失败（HTTP ${error.code}）${if (suffix.isBlank()) "" else "：$suffix"}"
     }
 
     private fun xstsMessage(body: String): String {

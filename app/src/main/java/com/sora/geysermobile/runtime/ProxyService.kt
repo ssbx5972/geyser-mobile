@@ -46,7 +46,11 @@ class ProxyService : Service() {
             // start() probes su (which can show the superuser prompt) and unpacks nothing else, so keep it off the
             // main thread
             Thread({
-                runCatching { app.runtime.start(server, account, shareOnLan = app.store.shareOnLan) }
+                val started = runCatching {
+                    app.runtime.start(server, account, shareOnLan = app.store.shareOnLan)
+                }.getOrDefault(false)
+                // Do not keep a "running" notification on screen when the JVM never came up
+                if (!started) stopSelf()
             }, "proxy-start").start()
         }
 

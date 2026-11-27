@@ -30,7 +30,6 @@ object YggdrasilAuth {
     /** Well-known providers offered in the UI. Any other API root can be typed in by hand. */
     val presets = listOf(
         Preset("LittleSkin", "https://littleskin.cn/api/yggdrasil"),
-        Preset("Blessing Skin（自建）", "https://skin.example.com/api/yggdrasil"),
         Preset("Ely.by", "https://authserver.ely.by/api/authlib-injector"),
     )
 

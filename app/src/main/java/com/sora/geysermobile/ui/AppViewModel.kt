@@ -7,7 +7,10 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.sora.geysermobile.GeyserApp
+import com.sora.geysermobile.BuildConfig
+import com.sora.geysermobile.auth.MicrosoftAuth
 import com.sora.geysermobile.data.Account
+import com.sora.geysermobile.data.AuthKind
 import com.sora.geysermobile.data.Server
 import com.sora.geysermobile.runtime.ProxyService
 import kotlinx.coroutines.launch
@@ -112,8 +115,25 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             if (!runtime.isInstalled()) install()
             if (!runtime.isInstalled()) return@launch
+            // A premium token lives 24 hours; renew it before the server gets a chance to reject it
+            val fresh = refreshIfExpiring(account) ?: return@launch
+            if (fresh !== account) saveAccount(fresh)
             // Going through the service keeps the proxy alive once the activity is gone
             ProxyService.start(app)
+        }
+    }
+
+    /** Returns the account to use, or null when the login has expired and the player has to sign in again. */
+    private suspend fun refreshIfExpiring(account: Account): Account? {
+        if (account.kind != AuthKind.MICROSOFT) return account
+        val clientId = BuildConfig.MS_CLIENT_ID
+        if (clientId.isBlank() || account.refreshToken == null) return account
+        if (account.expiresAt - System.currentTimeMillis() > 5 * 60_000L) return account
+        return try {
+            MicrosoftAuth.refresh(clientId, account)
+        } catch (e: Exception) {
+            error = "正版登录已过期，请在「账号」页重新登录：${e.message}"
+            null
         }
     }
 
