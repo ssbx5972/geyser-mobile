@@ -63,7 +63,7 @@ index 6bf7ef2..b96a6fe 100644
 -        transport.set("nethernet");
 +        // GeyserMobile: this upstream migration rewrites "raknet" to "nethernet" because RakNet-only was removed
 +        // from the desktop releases. This fork puts it back (see GeyserConfig.BedrockConfig.Transport.RAKNET), and
-+        // it is the only transport that runs on Android, so the value is left alone.
++        // the app serves it beside NetherNet for older clients, so the value is left alone.
      }
  
      static TransformAction renameAndMove(String... newPath) {
@@ -90,8 +90,8 @@ index c028aa9..b239526 100644
 -            BOTH;
 +            BOTH,
 +            /**
-+             * RakNet only. GeyserMobile addition: NetherNet needs libdatachannel, which has no Android build in the
-+             * standalone jar.
++             * RakNet only. GeyserMobile addition: upstream dropped it because RakNet was due to disappear, but
++             * clients older than Bedrock 26.60 speak only RakNet, so it stays available beside NetherNet.
 +             */
 +            RAKNET;
  
