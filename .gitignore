@@ -1,0 +1,16 @@
+# Build output
+.gradle/
+build/
+app/build/
+*.log
+
+# Local machine configuration
+local.properties
+.idea/
+*.iml
+
+# The Geyser fork used for local builds. CI clones upstream and applies patches/geyser-mobile.patch instead.
+geyser-fork/
+
+# Built from the patched Geyser source; CI produces it, so it is not tracked.
+app/src/main/assets/geyser.jar

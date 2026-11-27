@@ -1,0 +1,357 @@
+package com.sora.geysermobile.runtime
+
+import android.content.Context
+import com.google.gson.JsonObject
+import com.sora.geysermobile.data.Account
+import com.sora.geysermobile.data.AuthKind
+import com.sora.geysermobile.data.LOCAL_PORT
+import com.sora.geysermobile.data.Server
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+import java.util.zip.ZipInputStream
+
+/**
+ * Owns the bundled JVM and the Geyser process.
+ *
+ * Everything lives under the app's private files directory: the JRE is extracted from assets once, Geyser's config and
+ * the account file are rewritten on every start, and the JVM is started as a child process. Android allows executing
+ * binaries from app-private storage on every version this app targets, and running the real `bin/java` means
+ * `java.home` is derived from its own path, so no launcher shim is needed.
+ */
+class RuntimeManager(private val context: Context) {
+
+    val dataDir = File(context.filesDir, "runtime")
+    val jreDir = File(dataDir, "jre")
+    private val geyserDir = File(dataDir, "geyser")
+    private val jarFile = File(geyserDir, "geyser.jar")
+    private val configFile = File(geyserDir, "config.yml")
+    private val authFile = File(geyserDir, "external-auth.json")
+    private val installedMarker = File(dataDir, ".installed")
+
+    private var process: Process? = null
+
+    private val _log = MutableStateFlow<List<String>>(emptyList())
+    val log: StateFlow<List<String>> = _log.asStateFlow()
+
+    private val _running = MutableStateFlow(false)
+    val running: StateFlow<Boolean> = _running.asStateFlow()
+
+    /**
+     * True once the JRE and Geyser jar have been unpacked by *this* build of the app. The marker holds the asset
+     * version so an update that changes the bundled runtime unpacks again instead of running the old one.
+     */
+    fun isInstalled(): Boolean =
+        installedMarker.isFile &&
+            installedMarker.readText().trim() == ASSET_VERSION &&
+            File(jreDir, "bin/java").isFile &&
+            jarFile.isFile
+
+    /**
+     * Unpacks assets/jre.zip and assets/geyser.jar. Called on first start and after an app update.
+     *
+     * @param onProgress called with a human readable step and a 0..100 value
+     */
+    suspend fun install(onProgress: (String, Int) -> Unit = { _, _ -> }) = withContext(Dispatchers.IO) {
+        dataDir.mkdirs()
+        geyserDir.mkdirs()
+
+        if (!File(jreDir, "bin/java").isFile) {
+            onProgress("正在解压运行环境（约 60 秒）", 0)
+            jreDir.deleteRecursively()
+            jreDir.mkdirs()
+            unpackJre { percent -> onProgress("正在解压运行环境", percent) }
+        }
+
+        if (!jarFile.isFile) {
+            onProgress("正在释放代理组件", 90)
+            context.assets.open("geyser.jar").use { input ->
+                jarFile.outputStream().use { output -> input.copyTo(output) }
+            }
+        }
+
+        installedMarker.parentFile?.mkdirs()
+        installedMarker.writeText(ASSET_VERSION)
+        onProgress("准备完成", 100)
+    }
+
+    private fun unpackJre(onProgress: (Int) -> Unit) {
+        context.assets.open("jre.zip").use { raw ->
+            ZipInputStream(raw.buffered()).use { zip ->
+                var count = 0
+                while (true) {
+                    val entry = zip.nextEntry ?: break
+                    val target = File(jreDir, entry.name)
+                    // Zip entry names come from our own asset, but never let one escape the directory
+                    if (!target.canonicalPath.startsWith(jreDir.canonicalPath + File.separator)) {
+                        throw IOException("不安全的压缩包路径: ${entry.name}")
+                    }
+                    if (entry.isDirectory) {
+                        target.mkdirs()
+                    } else {
+                        target.parentFile?.mkdirs()
+                        target.outputStream().use { out -> zip.copyTo(out) }
+                        // The bundled JVM has to be runnable; zip carries no permission bits
+                        if (entry.name.startsWith("bin/") || entry.name.endsWith(".so") ||
+                            entry.name.endsWith(".so.1") || entry.name.endsWith("jspawnhelper") ||
+                            entry.name.endsWith("/jexec")
+                        ) {
+                            target.setExecutable(true, true)
+                        }
+                    }
+                    zip.closeEntry()
+                    if (++count % 40 == 0) {
+                        onProgress(minOf(89, count / 25))
+                    }
+                }
+            }
+        }
+        File(jreDir, "bin").listFiles()?.forEach { it.setExecutable(true, true) }
+    }
+
+    /** Writes config.yml and external-auth.json, then starts the JVM. */
+    @Synchronized
+    fun start(server: Server, account: Account, shareOnLan: Boolean, heapMb: Int = 512): Boolean {
+        if (process != null) return false
+        if (!isInstalled()) throw IllegalStateException("运行环境还没有准备好")
+
+        writeConfig(server, shareOnLan)
+        writeAccount(account)
+        File(geyserDir, "tmp").mkdirs()
+        _log.value = emptyList()
+
+        val javaCommand = listOf(
+            File(jreDir, "bin/java").absolutePath,
+            "-Xmx${heapMb}m",
+            "-XX:+UseSerialGC",
+            "-Dfile.encoding=UTF-8",
+            "-Duser.home=${geyserDir.absolutePath}",
+            "-Djava.io.tmpdir=${geyserDir.absolutePath}/tmp",
+            "-jar", jarFile.absolutePath,
+            "--nogui",
+            "-c", configFile.absolutePath,
+        )
+
+        // Normally the bundled bin/java is started as a plain child process: it behaves exactly like the JVM does in
+        // a terminal. That is allowed because the app targets API 28 (Android 10+ only blocks exec() from the app's
+        // home directory for apps targeting 29 and up).
+        //
+        // The two fallbacks exist for devices where that exec is still refused: running bin/java through su, and
+        // creating the JVM inside this process through libjvmbridge.so.
+        // The JVM's own native libraries live in the JRE; the few Termux support libraries it links against are
+        // packaged both there and as jniLibs, because the app linker namespace only searches the latter.
+        val libraryPath = listOf(
+            File(jreDir, "lib").absolutePath,
+            File(jreDir, "lib/server").absolutePath,
+            context.applicationInfo.nativeLibraryDir,
+        ).joinToString(":")
+
+        appendLog("启动: ${server.address}:${server.port}，账号 ${account.name}（${account.subtitle}）")
+
+        val direct = ProcessBuilder(javaCommand).directory(geyserDir).redirectErrorStream(true)
+        direct.environment()["LD_LIBRARY_PATH"] = libraryPath
+
+        var started: Process? = null
+        try {
+            started = direct.start()
+        } catch (e: IOException) {
+            appendLog("直接启动被系统拒绝（${e.message}），改用备用方式")
+            if (isRootAvailable()) {
+                val uid = android.os.Process.myUid()
+                val script = buildString {
+                    append("cd \"").append(geyserDir.absolutePath).append("\" && ")
+                    append("LD_LIBRARY_PATH=\"").append(libraryPath).append("\" ")
+                    append(javaCommand.joinToString(" ") { "\"$it\"" })
+                    // Geyser rewrites its config and logs as root; hand them back so the app can overwrite them
+                    append("; chown -R ").append(uid).append(":").append(uid)
+                    append(" \"").append(dataDir.absolutePath).append("\"")
+                }
+                started = runCatching {
+                    ProcessBuilder("su", "-c", script).redirectErrorStream(true).start()
+                }.getOrNull()
+            }
+            if (started == null) {
+                return startInProcess(heapMb)
+            }
+        }
+        val proc = started ?: return false
+        process = proc
+        _running.value = true
+
+        Thread({
+            proc.inputStream.bufferedReader().useLines { lines ->
+                lines.forEach { appendLog(it.trimEnd()) }
+            }
+            val exit = runCatching { proc.waitFor() }.getOrDefault(-1)
+            val wasStopped = process !== proc
+            process = null
+            _running.value = false
+            appendLog(if (wasStopped) "已停止" else "进程退出（code=$exit）")
+        }, "geyser-log").apply { isDaemon = true }.start()
+
+        return true
+    }
+
+    @Synchronized
+    fun stop() {
+        val current = process
+        if (current != null) {
+            appendLog("正在停止…")
+            current.destroy()
+            Thread {
+                if (!current.waitFor(5, TimeUnit.SECONDS)) current.destroyForcibly()
+            }.apply { isDaemon = true }.start()
+            return
+        }
+        if (_running.value) {
+            // The JVM lives in this process, so the only clean way out is to end it
+            appendLog("正在停止…")
+            _running.value = false
+            android.os.Process.killProcess(android.os.Process.myPid())
+        }
+    }
+
+    /** Last resort: create the JVM inside this process through libjvmbridge.so. */
+    private fun startInProcess(heapMb: Int): Boolean {
+        val consoleLog = File(geyserDir, "console.log")
+        consoleLog.delete()
+        if (!NativeJvm.load()) {
+            appendLog("启动失败: 无法加载 JVM 桥接库")
+            return false
+        }
+        val ok = NativeJvm.nativeStart(
+            jreDir.absolutePath,
+            jarFile.absolutePath,
+            dataDir.absolutePath,
+            heapMb,
+            consoleLog.absolutePath,
+            MAIN_CLASS,
+        )
+        if (!ok) {
+            appendLog("启动失败: JVM 未能创建")
+            return false
+        }
+        appendLog("已在应用进程内启动 JVM")
+        _running.value = true
+        tailConsoleLog(consoleLog)
+        return true
+    }
+
+    /** Follows the console log the in-process JVM writes to. */
+    private fun tailConsoleLog(file: File) {
+        Thread({
+            val buffer = StringBuilder()
+            while (_running.value) {
+                runCatching {
+                    if (file.isFile) {
+                        val text = file.readText()
+                        if (text.length < buffer.length) buffer.setLength(0)  // truncated on restart
+                        val fresh = text.substring(buffer.length)
+                        if (fresh.isNotEmpty()) {
+                            buffer.append(fresh)
+                            fresh.lineSequence().filter { it.isNotBlank() }.forEach { appendLog(it.trimEnd()) }
+                        }
+                    }
+                }
+                Thread.sleep(400)
+            }
+        }, "console-tail").apply { isDaemon = true }.start()
+    }
+
+    private var rootChecked = false
+    private var rootAvailable = false
+
+    /**
+     * Whether su actually works. The first call may show the superuser prompt, so it must not run on the main
+     * thread.
+     */
+    fun isRootAvailable(): Boolean {
+        if (rootChecked) return rootAvailable
+        rootChecked = true
+        rootAvailable = runCatching {
+            val probe = ProcessBuilder("su", "-c", "id").redirectErrorStream(true).start()
+            val output = probe.inputStream.bufferedReader().readText()
+            probe.waitFor(8, TimeUnit.SECONDS)
+            val ok = output.contains("uid=0")
+            if (!ok) appendLog("root 检测: su 返回「${output.trim().take(120)}」")
+            ok
+        }.getOrElse {
+            appendLog("root 检测失败: ${it.message}")
+            false
+        }
+        return rootAvailable
+    }
+
+    private fun writeConfig(server: Server, shareOnLan: Boolean) {
+        // Only the keys this app changes are written; Geyser fills the rest with its defaults and rewrites the file.
+        configFile.writeText(
+            """
+            bedrock:
+              address: ${if (shareOnLan) "0.0.0.0" else "127.0.0.1"}
+              port: $LOCAL_PORT
+              transport: raknet
+            java:
+              address: ${server.address}
+              port: ${server.port}
+              auth-type: external
+              external-auth-file: external-auth.json
+            gameplay:
+              server-name: 间歇泉
+            """.trimIndent()
+        )
+    }
+
+    private fun writeAccount(account: Account) {
+        val json = JsonObject().apply {
+            addProperty("name", account.name)
+            account.uuid?.let { addProperty("uuid", it) }
+            if (account.kind != AuthKind.OFFLINE) {
+                account.accessToken?.let { addProperty("accessToken", it) }
+            }
+            account.joinUrl?.let { addProperty("joinUrl", it) }
+        }
+        authFile.writeText(json.toString())
+        authFile.setReadable(false, false)
+        authFile.setReadable(true, true)
+    }
+
+    private companion object {
+        const val MAIN_CLASS = "org.geysermc.geyser.platform.standalone.GeyserStandaloneBootstrap"
+        const val ASSET_VERSION = "3"
+    }
+
+    /** log4j writes ANSI colour sequences to the console; the log view shows plain text. */
+    private fun stripAnsi(text: String): String {
+        if (text.indexOf(27.toChar()) < 0) return text
+        val out = StringBuilder(text.length)
+        var i = 0
+        while (i < text.length) {
+            val c = text[i]
+            if (c.code == 27 && i + 1 < text.length && text[i + 1] == '[') {
+                i += 2
+                while (i < text.length && (text[i].isDigit() || text[i] == ';')) i++
+                if (i < text.length) i++
+            } else {
+                out.append(c)
+                i++
+            }
+        }
+        return out.toString()
+    }
+
+    private fun appendLog(line: String) {
+        val cleaned = stripAnsi(line).trimEnd()
+        val current = _log.value
+        val next = if (current.size > 800) {
+            current.subList(current.size - 700, current.size) + cleaned
+        } else {
+            current + cleaned
+        }
+        _log.value = next
+    }
+}

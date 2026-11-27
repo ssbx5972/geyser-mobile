@@ -1,0 +1,460 @@
+diff --git a/api/src/main/java/org/geysermc/geyser/api/network/AuthType.java b/api/src/main/java/org/geysermc/geyser/api/network/AuthType.java
+index 3176f33..49eebe0 100644
+--- a/api/src/main/java/org/geysermc/geyser/api/network/AuthType.java
++++ b/api/src/main/java/org/geysermc/geyser/api/network/AuthType.java
+@@ -38,7 +38,16 @@ public enum AuthType {
+      * authentication type does not necessarily mean the Floodgate plugin is installed; it only means that this
+      * authentication type will be attempted.
+      */
+-    FLOODGATE;
++    FLOODGATE,
++    /**
++     * Uses a Java account supplied by the host application instead of one authenticated through Geyser's own
++     * Microsoft flow. This covers offline servers (no token), Mojang/Microsoft accounts and Yggdrasil
++     * (authlib-injector compatible) accounts such as Blessing Skin, LittleSkin or Ely.by.
++     *
++     * <p>The credentials are read from {@code java.external-auth-file}, which the host application writes before
++     * starting Geyser. This is a GeyserMobile addition and is not part of upstream Geyser.</p>
++     */
++    EXTERNAL;
+ 
+     private static final AuthType[] VALUES = values();
+ 
+diff --git a/core/src/main/java/org/geysermc/geyser/GeyserImpl.java b/core/src/main/java/org/geysermc/geyser/GeyserImpl.java
+index 5c20f1b..f93c19b 100644
+--- a/core/src/main/java/org/geysermc/geyser/GeyserImpl.java
++++ b/core/src/main/java/org/geysermc/geyser/GeyserImpl.java
+@@ -528,8 +528,12 @@ public class GeyserImpl implements GeyserApi, EventRegistrar {
+         if (transport.raknet()) {
+             startRaknet(config, logger);
+         }
+-        this.netherNetServer = new NetherNetServer(this);
+-        this.netherNetServer.start();
++        // GeyserMobile: with the RakNet-only transport there is no WebRTC side to start (and no libdatachannel
++        // to start it with on Android).
++        if (transport.nethernet()) {
++            this.netherNetServer = new NetherNetServer(this);
++            this.netherNetServer.start();
++        }
+ 
+         if (config.java().authType() == AuthType.FLOODGATE) {
+             try {
+diff --git a/core/src/main/java/org/geysermc/geyser/configuration/ConfigMigrations.java b/core/src/main/java/org/geysermc/geyser/configuration/ConfigMigrations.java
+index 6bf7ef2..b96a6fe 100644
+--- a/core/src/main/java/org/geysermc/geyser/configuration/ConfigMigrations.java
++++ b/core/src/main/java/org/geysermc/geyser/configuration/ConfigMigrations.java
+@@ -286,20 +286,9 @@ public class ConfigMigrations {
+      * version, and again once overrides apply.
+      */
+     static void moveRakNetOnly(ConfigurationNode transport, @Nullable GeyserLogger logger) throws SerializationException {
+-        if (!"raknet".equalsIgnoreCase(transport.getString())) {
+-            return;
+-        }
+-        if (logger != null) {
+-            logger.error("      / \\");
+-            logger.error("     /   \\      WARNING! Raknet-only transport has now been REMOVED.");
+-            logger.error("    /  |  \\     Your server now tries to use NetherNet transport,");
+-            logger.error("   /   |   \\    which means you MUST setup the network configurations required.");
+-            logger.error("  /         \\   Please see our blog post over at https://geysermc.org/blog/preparing-for-nethernet");
+-            logger.error(" /     o     \\  on how to configure NetherNet for your server.");
+-            logger.error("/_____________\\");
+-        }
+-        // Not "both", so signaling and WebRTC can share the Bedrock port without RakNet in the way
+-        transport.set("nethernet");
++        // GeyserMobile: this upstream migration rewrites "raknet" to "nethernet" because RakNet-only was removed
++        // from the desktop releases. This fork puts it back (see GeyserConfig.BedrockConfig.Transport.RAKNET), and
++        // it is the only transport that runs on Android, so the value is left alone.
+     }
+ 
+     static TransformAction renameAndMove(String... newPath) {
+diff --git a/core/src/main/java/org/geysermc/geyser/configuration/GeyserConfig.java b/core/src/main/java/org/geysermc/geyser/configuration/GeyserConfig.java
+index c028aa9..b239526 100644
+--- a/core/src/main/java/org/geysermc/geyser/configuration/GeyserConfig.java
++++ b/core/src/main/java/org/geysermc/geyser/configuration/GeyserConfig.java
+@@ -276,7 +276,10 @@ public interface GeyserConfig {
+         @Comment("""
+             How Bedrock players can connect. Changes require a restart.
+             "nethernet": the new connection method for Bedrock Edition. It needs signaling, see "signaling" below.
+-            "both": accepts NetherNet and RakNet. Each needs its own UDP port, see "port" and "webrtc-port".""")
++            "both": accepts NetherNet and RakNet. Each needs its own UDP port, see "port" and "webrtc-port".
++            "raknet": only RakNet (UDP, the classic "Add Server" connection). Needs no native library and no
++            signaling, so it is the only transport that works on platforms without a libdatachannel build
++            (such as Android).""")
+         default Transport transport() {
+             return Transport.NETHERNET;
+         }
+@@ -323,10 +326,19 @@ public interface GeyserConfig {
+ 
+         enum Transport {
+             NETHERNET,
+-            BOTH;
++            BOTH,
++            /**
++             * RakNet only. GeyserMobile addition: NetherNet needs libdatachannel, which has no Android build in the
++             * standalone jar.
++             */
++            RAKNET;
+ 
+             public boolean raknet() {
+-                return this == BOTH;
++                return this != NETHERNET;
++            }
++
++            public boolean nethernet() {
++                return this != RAKNET;
+             }
+         }
+     }
+@@ -346,6 +358,19 @@ public interface GeyserConfig {
+         }
+ 
+         void authType(AuthType authType);
++
++        @Comment("""
++            Only used when "auth-type" is "external". File, relative to this config folder, holding the Java account
++            to log in with, written by the GeyserMobile app:
++            {"name": "...", "uuid": "...", "accessToken": "...", "joinUrl": "..."}
++            Leave "accessToken" empty to log in as an offline account with the given name. "joinUrl" is the session
++            server join endpoint: the Mojang one for Microsoft accounts, or "{yggdrasil-api-root}/sessionserver/session/minecraft/join"
++            for Yggdrasil (authlib-injector) accounts. GeyserMobile addition.""")
++        @DefaultString("external-auth.json")
++        String externalAuthFile();
++
++        void externalAuthFile(String file);
++
+         boolean forwardHostname();
+ 
+         @Override
+diff --git a/core/src/main/java/org/geysermc/geyser/network/bedrock/UpstreamPacketHandler.java b/core/src/main/java/org/geysermc/geyser/network/bedrock/UpstreamPacketHandler.java
+index 74c74ad..1803f04 100644
+--- a/core/src/main/java/org/geysermc/geyser/network/bedrock/UpstreamPacketHandler.java
++++ b/core/src/main/java/org/geysermc/geyser/network/bedrock/UpstreamPacketHandler.java
+@@ -132,7 +132,10 @@ public class UpstreamPacketHandler extends LoggingPacketHandler {
+         switch (packet.getStatus()) {
+             case COMPLETED -> {
+                 finishedResourcePackSending = true;
+-                if (geyser.config().java().authType() != AuthType.ONLINE) {
++                if (geyser.config().java().authType() == AuthType.EXTERNAL) {
++                    // GeyserMobile: the account comes from the app, not from a Bedrock-side Microsoft login
++                    session.authenticateExternal();
++                } else if (geyser.config().java().authType() != AuthType.ONLINE) {
+                     session.authenticate(session.getAuthData().name());
+                 } else if (!couldLoginUserByName(session.getAuthData().name())) {
+                     // We must spawn the white world
+diff --git a/core/src/main/java/org/geysermc/geyser/session/GeyserSession.java b/core/src/main/java/org/geysermc/geyser/session/GeyserSession.java
+index 623126d..1a380ec 100644
+--- a/core/src/main/java/org/geysermc/geyser/session/GeyserSession.java
++++ b/core/src/main/java/org/geysermc/geyser/session/GeyserSession.java
+@@ -173,6 +173,8 @@ import org.geysermc.geyser.registry.type.BlockMappings;
+ import org.geysermc.geyser.registry.type.ItemMappings;
+ import org.geysermc.geyser.session.auth.AuthData;
+ import org.geysermc.geyser.session.auth.BedrockClientData;
++import org.geysermc.geyser.session.auth.ExternalAuthCredentials;
++import org.geysermc.geyser.session.auth.ExternalSessionService;
+ import org.geysermc.geyser.session.cache.AdvancementsCache;
+ import org.geysermc.geyser.session.cache.BlockBreakHandler;
+ import org.geysermc.geyser.session.cache.BookEditCache;
+@@ -282,6 +284,11 @@ public class GeyserSession implements GeyserConnection, GeyserCommandSource, Jav
+     private final EventLoop tickEventLoop;
+     @Setter
+     private AuthData authData;
++
++    /**
++     * GeyserMobile: non-null when this session logs in through an external Yggdrasil session server.
++     */
++    private String externalJoinUrl;
+     private BedrockClientData clientData;
+     @Accessors(fluent = true)
+     private String locale = GeyserLocale.getDefaultLocale();
+@@ -1066,6 +1073,47 @@ public class GeyserSession implements GeyserConnection, GeyserCommandSource, Jav
+         }
+     }
+ 
++    /**
++     * GeyserMobile: logs in with the Java account the app wrote to {@code java.external-auth-file}.
++     *
++     * <p>An empty access token means an offline account, and the name from the file is used instead of the Bedrock
++     * username. Otherwise the app has already authenticated against Microsoft or a Yggdrasil provider and we only
++     * have to present the token.</p>
++     */
++    public void authenticateExternal() {
++        if (loggedIn) {
++            geyser.getLogger().severe(GeyserLocale.getLocaleStringLog("geyser.auth.already_loggedin",
++                getAuthData() == null ? UNKNOWN_LOG_NAME : getAuthData().name()));
++            return;
++        }
++
++        loggingIn = true;
++
++        final ExternalAuthCredentials credentials = ExternalAuthCredentials.load(
++            geyser.configDirectory(), geyser.config().java().externalAuthFile());
++        if (credentials == null) {
++            // Also logged, but the player needs to see something rather than a closed connection
++            disconnect("GeyserMobile: 账号配置读取失败，请在 App 中重新登录");
++            return;
++        }
++
++        this.externalJoinUrl = credentials.joinUrl();
++        // Same rule as the other auth paths: spaces would produce an illegal Java nickname
++        final String name = credentials.name().replace(' ', '_');
++
++        if (credentials.accessToken() == null) {
++            protocol = new MinecraftProtocol(name);
++        } else {
++            protocol = new MinecraftProtocol(new GameProfile(credentials.uuid(), name), credentials.accessToken());
++        }
++
++        try {
++            connectDownstream();
++        } catch (Throwable t) {
++            t.printStackTrace();
++        }
++    }
++
+     public void authenticateWithAuthChain(String authChain) {
+         if (loggedIn) {
+             geyser.getLogger().severe(GeyserLocale.getLocaleStringLog("geyser.auth.already_loggedin", getAuthData() == null ? UNKNOWN_LOG_NAME : getAuthData().name()));
+@@ -1242,6 +1290,13 @@ public class GeyserSession implements GeyserConnection, GeyserCommandSource, Jav
+         // Disable automatic creation of a new TcpClientSession when transferring - we don't use that functionality.
+         this.downstream.getSession().setFlag(MinecraftConstants.FOLLOW_TRANSFERS, false);
+ 
++        // GeyserMobile: a Yggdrasil (authlib-injector) account has to join through its own session server. The Mojang
++        // endpoint is MCProtocolLib's default, so this is only set when the app supplied a different one.
++        if (this.externalJoinUrl != null) {
++            this.downstream.getSession().setFlag(MinecraftConstants.SESSION_SERVICE_KEY,
++                new ExternalSessionService(this.geyser.getLogger(), this.externalJoinUrl));
++        }
++
+         if (geyser.config().advanced().java().useHaproxyProtocol()) {
+             downstream.setFlag(BuiltinFlags.CLIENT_PROXIED_ADDRESS, upstream.getAddress());
+         }
+diff --git a/core/src/main/java/org/geysermc/geyser/session/auth/ExternalAuthCredentials.java b/core/src/main/java/org/geysermc/geyser/session/auth/ExternalAuthCredentials.java
+new file mode 100644
+index 0000000..11560aa
+--- /dev/null
++++ b/core/src/main/java/org/geysermc/geyser/session/auth/ExternalAuthCredentials.java
+@@ -0,0 +1,114 @@
++/*
++ * Copyright (c) 2019-2026 GeyserMC. http://geysermc.org
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++ * THE SOFTWARE.
++ */
++
++package org.geysermc.geyser.session.auth;
++
++import com.google.gson.JsonObject;
++import com.google.gson.JsonParseException;
++import org.checkerframework.checker.nullness.qual.Nullable;
++import org.geysermc.geyser.GeyserImpl;
++
++import java.io.IOException;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.UUID;
++
++/**
++ * GeyserMobile addition: the Java account the host application wants this session to log in with.
++ *
++ * <p>Written by the app to {@code java.external-auth-file} before Geyser starts. Covers all three account kinds the
++ * app offers:</p>
++ * <ul>
++ *     <li>offline: {@code accessToken} empty, only {@code name} (and an optional {@code uuid})</li>
++ *     <li>Microsoft: {@code accessToken} is the Minecraft services token, no {@code joinUrl} (Mojang's is used)</li>
++ *     <li>Yggdrasil (authlib-injector): {@code accessToken} and a {@code joinUrl} under the provider's API root</li>
++ * </ul>
++ *
++ * @param name        the Java username
++ * @param uuid        the Java UUID, may be null for offline accounts
++ * @param accessToken the Java access token, null or empty for offline accounts
++ * @param joinUrl     session server join endpoint, null to use the Mojang default
++ */
++public record ExternalAuthCredentials(String name, @Nullable UUID uuid, @Nullable String accessToken,
++                                      @Nullable String joinUrl) {
++
++    /**
++     * Reads the credentials file. Returns null when it is missing or unusable, so the caller can disconnect with a
++     * message instead of throwing out of the packet handler.
++     */
++    public static @Nullable ExternalAuthCredentials load(Path configFolder, String fileName) {
++        Path path = configFolder.resolve(fileName);
++        if (!Files.isRegularFile(path)) {
++            GeyserImpl.getInstance().getLogger().severe("External auth file " + path + " does not exist!");
++            return null;
++        }
++
++        try {
++            String contents = Files.readString(path, StandardCharsets.UTF_8);
++            JsonObject json = GeyserImpl.GSON.fromJson(contents, JsonObject.class);
++            if (json == null || !json.has("name") || json.get("name").isJsonNull()) {
++                GeyserImpl.getInstance().getLogger().severe("External auth file " + path + " has no \"name\"!");
++                return null;
++            }
++
++            String name = json.get("name").getAsString();
++            UUID uuid = null;
++            if (json.has("uuid") && !json.get("uuid").isJsonNull()) {
++                String rawUuid = json.get("uuid").getAsString();
++                uuid = rawUuid.indexOf('-') >= 0 ? UUID.fromString(rawUuid) : fromUndashed(rawUuid);
++            }
++
++            String accessToken = null;
++            if (json.has("accessToken") && !json.get("accessToken").isJsonNull()) {
++                accessToken = json.get("accessToken").getAsString();
++                if (accessToken.isBlank()) {
++                    accessToken = null;
++                }
++            }
++
++            String joinUrl = null;
++            if (json.has("joinUrl") && !json.get("joinUrl").isJsonNull()) {
++                joinUrl = json.get("joinUrl").getAsString();
++                if (joinUrl.isBlank()) {
++                    joinUrl = null;
++                }
++            }
++
++            if (accessToken != null && uuid == null) {
++                GeyserImpl.getInstance().getLogger().severe("External auth file " + path
++                    + " has an access token but no \"uuid\"; online servers reject that.");
++                return null;
++            }
++
++            return new ExternalAuthCredentials(name, uuid, accessToken, joinUrl);
++        } catch (IOException | JsonParseException | IllegalArgumentException e) {
++            GeyserImpl.getInstance().getLogger().error("Could not read external auth file " + path, e);
++            return null;
++        }
++    }
++
++    private static UUID fromUndashed(String raw) {
++        return new UUID(Long.parseUnsignedLong(raw.substring(0, 16), 16),
++            Long.parseUnsignedLong(raw.substring(16), 16));
++    }
++}
+diff --git a/core/src/main/java/org/geysermc/geyser/session/auth/ExternalSessionService.java b/core/src/main/java/org/geysermc/geyser/session/auth/ExternalSessionService.java
+new file mode 100644
+index 0000000..424170b
+--- /dev/null
++++ b/core/src/main/java/org/geysermc/geyser/session/auth/ExternalSessionService.java
+@@ -0,0 +1,104 @@
++/*
++ * Copyright (c) 2019-2026 GeyserMC. http://geysermc.org
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++ * THE SOFTWARE.
++ */
++
++package org.geysermc.geyser.session.auth;
++
++import com.google.gson.JsonObject;
++import org.geysermc.geyser.GeyserImpl;
++import org.geysermc.geyser.GeyserLogger;
++import org.geysermc.mcprotocollib.auth.GameProfile;
++import org.geysermc.mcprotocollib.auth.SessionService;
++
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++import java.net.HttpURLConnection;
++import java.net.URI;
++import java.net.URL;
++import java.nio.charset.StandardCharsets;
++import java.util.Objects;
++
++/**
++ * GeyserMobile addition: a {@link SessionService} that joins through an arbitrary Yggdrasil session server instead of
++ * {@code sessionserver.mojang.com}, so accounts from authlib-injector providers (Blessing Skin, LittleSkin, Ely.by, …)
++ * can be used.
++ *
++ * <p>The request body and the server ID hash are the vanilla ones; authlib-injector implements the same protocol, so
++ * only the endpoint differs. The UUID is sent undashed, as the Yggdrasil specification requires.</p>
++ */
++public class ExternalSessionService extends SessionService {
++    private final GeyserLogger logger;
++    private final URL joinUrl;
++
++    public ExternalSessionService(GeyserLogger logger, String joinUrl) {
++        this.logger = logger;
++        try {
++            this.joinUrl = URI.create(joinUrl).toURL();
++        } catch (Exception e) {
++            throw new IllegalArgumentException("Invalid session join URL: " + joinUrl, e);
++        }
++        if (!"https".equalsIgnoreCase(joinUrl.substring(0, Math.min(joinUrl.length(), 5))) && logger.isDebug()) {
++            logger.debug("Joining through a non-HTTPS session server: " + joinUrl);
++        }
++    }
++
++    @Override
++    public void joinServer(GameProfile profile, String authenticationToken, String serverId) throws IOException {
++        JsonObject body = new JsonObject();
++        body.addProperty("accessToken", authenticationToken);
++        body.addProperty("selectedProfile", Objects.requireNonNull(profile.getId(),
++            "GameProfile must have a UUID to join server").toString().replace("-", ""));
++        body.addProperty("serverId", serverId);
++
++        HttpURLConnection connection = (HttpURLConnection) joinUrl.openConnection();
++        connection.setRequestMethod("POST");
++        connection.setConnectTimeout(15_000);
++        connection.setReadTimeout(15_000);
++        connection.setDoOutput(true);
++        connection.setRequestProperty("Content-Type", "application/json");
++        connection.setRequestProperty("Accept", "application/json");
++        connection.setRequestProperty("User-Agent", "GeyserMobile");
++
++        try (OutputStream out = connection.getOutputStream()) {
++            out.write(GeyserImpl.GSON.toJson(body).getBytes(StandardCharsets.UTF_8));
++        }
++
++        int responseCode = connection.getResponseCode();
++        if (responseCode < 200 || responseCode >= 300) {
++            String error = "";
++            try (InputStream errorStream = connection.getErrorStream()) {
++                if (errorStream != null) {
++                    error = new String(errorStream.readAllBytes(), StandardCharsets.UTF_8);
++                }
++            } catch (IOException ignored) {
++                // The status code alone still tells the caller what happened
++            }
++            throw new IOException("Session join at " + joinUrl + " failed with HTTP " + responseCode
++                + (error.isEmpty() ? "" : ": " + error));
++        }
++        connection.disconnect();
++
++        if (logger.isDebug()) {
++            logger.debug("Joined session server " + joinUrl + " as " + profile.getName());
++        }
++    }
++}

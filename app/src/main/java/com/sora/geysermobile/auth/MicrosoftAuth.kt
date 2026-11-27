@@ -1,0 +1,210 @@
+package com.sora.geysermobile.auth
+
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
+import com.sora.geysermobile.data.Account
+import com.sora.geysermobile.data.AuthKind
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import okhttp3.FormBody
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+
+/**
+ * Microsoft account login, the same chain the official launcher walks:
+ * Microsoft OAuth (device code) → Xbox Live → XSTS → Minecraft services → profile.
+ *
+ * Device code rather than a WebView: it works with any browser, survives the phone switching apps, and keeps the
+ * password out of the app entirely.
+ */
+object MicrosoftAuth {
+
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .build()
+
+    private const val SCOPE = "XboxLive.signin offline_access"
+    private const val DEVICE_CODE_URL = "https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode"
+    private const val TOKEN_URL = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token"
+
+    data class DeviceCode(
+        val userCode: String,
+        val verificationUri: String,
+        val deviceCode: String,
+        val intervalSeconds: Int,
+        val expiresInSeconds: Int,
+    )
+
+    /** Asks Microsoft for a code the player types into the browser. */
+    suspend fun requestDeviceCode(clientId: String): DeviceCode = withContext(Dispatchers.IO) {
+        val body = FormBody.Builder()
+            .add("client_id", clientId)
+            .add("scope", SCOPE)
+            .build()
+        val response = post(DEVICE_CODE_URL, body)
+        DeviceCode(
+            userCode = response.get("user_code").asString,
+            verificationUri = response.get("verification_uri").asString,
+            deviceCode = response.get("device_code").asString,
+            intervalSeconds = response.get("interval")?.asInt ?: 5,
+            expiresInSeconds = response.get("expires_in")?.asInt ?: 900,
+        )
+    }
+
+    /**
+     * Polls until the player has finished the browser step, then completes the Xbox and Minecraft chain.
+     * Cancellation (closing the dialog) simply stops polling.
+     */
+    suspend fun awaitAccount(clientId: String, code: DeviceCode): Account = withContext(Dispatchers.IO) {
+        val deadline = System.currentTimeMillis() + code.expiresInSeconds * 1000L
+        var interval = code.intervalSeconds.coerceAtLeast(1)
+        var oauth: JsonObject? = null
+
+        while (System.currentTimeMillis() < deadline) {
+            delay(interval * 1000L)
+            val body = FormBody.Builder()
+                .add("grant_type", "urn:ietf:params:oauth:grant-type:device_code")
+                .add("client_id", clientId)
+                .add("device_code", code.deviceCode)
+                .build()
+            try {
+                oauth = post(TOKEN_URL, body)
+                break
+            } catch (e: PendingException) {
+                when (e.errorCode) {
+                    "authorization_pending" -> Unit
+                    "slow_down" -> interval += 5
+                    "expired_token" -> throw IOException("验证码已过期，请重新登录")
+                    "authorization_declined" -> throw IOException("已在网页上取消登录")
+                    else -> throw IOException(e.message ?: "登录失败")
+                }
+            }
+        }
+        val msToken = oauth?.get("access_token")?.asString ?: throw IOException("登录超时，请重试")
+        val refreshToken = oauth.get("refresh_token")?.takeIf { !it.isJsonNull }?.asString
+
+        val (xstsToken, userHash) = xboxChain(msToken)
+        val (accessToken, expiresIn) = minecraftToken(xstsToken, userHash)
+        val profile = minecraftProfile(accessToken)
+
+        Account(
+            kind = AuthKind.MICROSOFT,
+            name = profile.get("name").asString,
+            uuid = profile.get("id").asString,
+            accessToken = accessToken,
+            refreshToken = refreshToken,
+            expiresAt = System.currentTimeMillis() + expiresIn * 1000L,
+        )
+    }
+
+    /** Xbox Live token, then an XSTS token authorised for Minecraft. */
+    private fun xboxChain(msAccessToken: String): Pair<String, String> {
+        val xbl = JsonObject().apply {
+            add("Properties", JsonObject().apply {
+                addProperty("AuthMethod", "RPS")
+                addProperty("SiteName", "user.auth.xboxlive.com")
+                addProperty("RpsTicket", "d=$msAccessToken")
+            })
+            addProperty("RelyingParty", "http://auth.xboxlive.com")
+            addProperty("TokenType", "JWT")
+        }
+
+        val xblResponse = postJson("https://user.auth.xboxlive.com/user/authenticate", xbl)
+        val xblToken = xblResponse.get("Token").asString
+
+        val xsts = JsonObject().apply {
+            add("Properties", JsonObject().apply {
+                addProperty("SandboxId", "RETAIL")
+                add("UserTokens", com.google.gson.JsonArray().apply { add(xblToken) })
+            })
+            addProperty("RelyingParty", "rp://api.minecraftservices.com/")
+            addProperty("TokenType", "JWT")
+        }
+
+        val xstsResponse = try {
+            postJson("https://xsts.auth.xboxlive.com/xsts/authorize", xsts)
+        } catch (e: HttpError) {
+            throw IOException(xstsMessage(e.body), e)
+        }
+
+        val userHash = xstsResponse.getAsJsonObject("DisplayClaims")
+            .getAsJsonArray("xui")[0].asJsonObject.get("uhs").asString
+        return xstsResponse.get("Token").asString to userHash
+    }
+
+    private fun minecraftToken(xstsToken: String, userHash: String): Pair<String, Long> {
+        val body = JsonObject().apply {
+            addProperty("identityToken", "XBL3.0 x=$userHash;$xstsToken")
+        }
+        val response = try {
+            postJson("https://api.minecraftservices.com/authentication/login_with_xbox", body)
+        } catch (e: HttpError) {
+            throw IOException("该微软账号无法登录 Minecraft，请确认已购买 Java 版", e)
+        }
+        return response.get("access_token").asString to (response.get("expires_in")?.asLong ?: 86_400L)
+    }
+
+    private fun minecraftProfile(accessToken: String): JsonObject {
+        val request = Request.Builder()
+            .url("https://api.minecraftservices.com/minecraft/profile")
+            .header("Authorization", "Bearer $accessToken")
+            .build()
+        client.newCall(request).execute().use { response ->
+            val text = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                throw IOException("该微软账号没有 Java 版 Minecraft")
+            }
+            return JsonParser.parseString(text).asJsonObject
+        }
+    }
+
+    private fun xstsMessage(body: String): String {
+        val code = runCatching {
+            JsonParser.parseString(body).asJsonObject.get("XErr")?.asLong
+        }.getOrNull()
+        return when (code) {
+            2148916233L -> "这个微软账号还没有 Xbox 档案，请先在 xbox.com 创建"
+            2148916235L -> "该地区无法使用 Xbox Live"
+            2148916238L -> "未成年人账号需要先加入家庭组"
+            else -> "Xbox 验证失败（XErr=$code）"
+        }
+    }
+
+    private fun post(url: String, form: FormBody): JsonObject {
+        val request = Request.Builder().url(url).post(form).build()
+        client.newCall(request).execute().use { response ->
+            val text = response.body?.string().orEmpty()
+            val json = runCatching { JsonParser.parseString(text).asJsonObject }.getOrNull()
+            if (!response.isSuccessful) {
+                val error = json?.get("error")?.asString
+                // The device code flow uses 400 + error for "not yet", which is not a failure
+                if (error != null) throw PendingException(error)
+                throw IOException("HTTP ${response.code}")
+            }
+            return json ?: throw IOException("响应无法解析")
+        }
+    }
+
+    private fun postJson(url: String, body: JsonObject): JsonObject {
+        val request = Request.Builder()
+            .url(url)
+            .post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .header("Accept", "application/json")
+            .build()
+        client.newCall(request).execute().use { response ->
+            val text = response.body?.string().orEmpty()
+            if (!response.isSuccessful) throw HttpError(response.code, text)
+            return JsonParser.parseString(text).asJsonObject
+        }
+    }
+
+    private class PendingException(val errorCode: String) : IOException(errorCode)
+
+    private class HttpError(val code: Int, val body: String) : IOException("HTTP $code")
+}

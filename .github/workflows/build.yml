@@ -1,0 +1,141 @@
+name: Build APK
+
+# Geyser has no git tags — every build (including the one download.geysermc.org serves as "latest") is cut from
+# master. So "follow upstream" means following master's commit, and the workflow treats a new SHA as a new version.
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+  schedule:
+    # Daily, at an off-peak minute. Rebuilds only when upstream master moved.
+    - cron: '23 4 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Rebuild even if upstream master has not moved'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      GEYSER_REPO: https://github.com/GeyserMC/Geyser
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve upstream commit
+        id: upstream
+        run: |
+          set -euo pipefail
+          SHA=$(git ls-remote "$GEYSER_REPO" refs/heads/master | cut -f1)
+          PINNED=$(cat geyser-version.txt 2>/dev/null | tr -d '[:space:]' || true)
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "pinned=$PINNED" >> "$GITHUB_OUTPUT"
+          if [ "$SHA" = "$PINNED" ] && [ "${{ inputs.force }}" != "true" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "upstream=$SHA pinned=$PINNED"
+
+      - name: Nothing to do
+        if: steps.upstream.outputs.changed == 'false'
+        run: echo "Upstream master is unchanged (${{ steps.upstream.outputs.sha }}); skipping the build."
+
+      - uses: actions/setup-java@v4
+        if: steps.upstream.outputs.changed == 'true'
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: gradle/actions/setup-gradle@v4
+        if: steps.upstream.outputs.changed == 'true'
+
+      - name: Build patched Geyser
+        if: steps.upstream.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          git clone --filter=blob:none "$GEYSER_REPO" geyser-src
+          cd geyser-src
+          git checkout "${{ steps.upstream.outputs.sha }}"
+          git submodule update --init core/src/main/resources/languages core/src/main/resources/mappings
+          # If this fails, upstream changed one of the files we patch: update patches/geyser-mobile.patch.
+          git apply --verbose "$GITHUB_WORKSPACE/patches/geyser-mobile.patch"
+          ./gradlew :standalone:shadowJar --no-daemon
+          cp bootstrap/standalone/build/libs/Geyser-Standalone.jar "$GITHUB_WORKSPACE/app/src/main/assets/geyser.jar"
+          echo "GEYSER_COMMIT=${{ steps.upstream.outputs.sha }}" >> "$GITHUB_ENV"
+
+      - uses: android-actions/setup-android@v3
+        if: steps.upstream.outputs.changed == 'true'
+
+      - name: Install SDK packages
+        if: steps.upstream.outputs.changed == 'true'
+        run: sdkmanager --install "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Decode signing keystore
+        if: steps.upstream.outputs.changed == 'true'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "${KEYSTORE_BASE64:-}" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            echo "GEYSER_KEYSTORE=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+          else
+            echo "No KEYSTORE_BASE64 secret; the APK will be signed with the debug key."
+          fi
+
+      - name: Build APK
+        if: steps.upstream.outputs.changed == 'true'
+        env:
+          GEYSER_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          GEYSER_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          GEYSER_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          SHORT=$(echo "${{ steps.upstream.outputs.sha }}" | cut -c1-7)
+          ./gradlew :app:assembleRelease --no-daemon -PversionNameOverride="$SHORT"
+          mkdir -p out
+          cp app/build/outputs/apk/release/app-release.apk "out/geyser-mobile-$SHORT.apk"
+          ls -lh out
+
+      - uses: actions/upload-artifact@v4
+        if: steps.upstream.outputs.changed == 'true'
+        with:
+          name: geyser-mobile-${{ steps.upstream.outputs.sha }}
+          path: out/*.apk
+          retention-days: 30
+
+      - name: Publish release
+        if: steps.upstream.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          SHA="${{ steps.upstream.outputs.sha }}"
+          SHORT=$(echo "$SHA" | cut -c1-7)
+          TAG="geyser-$SHORT"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists"
+          else
+            gh release create "$TAG" out/geyser-mobile-$SHORT.apk \
+              --title "间歇泉 $SHORT" \
+              --notes "Built from GeyserMC/Geyser@$SHA with patches/geyser-mobile.patch."
+          fi
+          echo "$SHA" > geyser-version.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add geyser-version.txt
+          git commit -m "chore: follow Geyser master $SHORT" || echo "nothing to commit"
+          git push
