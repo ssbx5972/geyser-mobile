@@ -1,2 +1,5 @@
 # Shell scripts must stay LF: they run in the Linux CI and in Git Bash, where CRLF breaks the shebang.
 *.sh text eol=lf
+
+# Patches are applied with git apply in CI; CRLF would make them fail to match.
+*.patch text eol=lf
