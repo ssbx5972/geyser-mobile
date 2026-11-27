@@ -77,12 +77,19 @@ jobs:
           cp bootstrap/standalone/build/libs/Geyser-Standalone.jar "$GITHUB_WORKSPACE/app/src/main/assets/geyser.jar"
           echo "GEYSER_COMMIT=${{ steps.upstream.outputs.sha }}" >> "$GITHUB_ENV"
 
-      - uses: android-actions/setup-android@v3
+      - name: Set up Android SDK
         if: steps.upstream.outputs.changed == 'true'
-
-      - name: Install SDK packages
-        if: steps.upstream.outputs.changed == 'true'
-        run: sdkmanager --install "platforms;android-35" "build-tools;35.0.0"
+        run: |
+          set -euo pipefail
+          # The runner image already ships the SDK; the android-actions/setup-android action is not used because
+          # it tries to install a "tools" package that no longer exists in the SDK repository.
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          echo "SDK: $SDK"
+          echo "sdk.dir=$SDK" > local.properties
+          SDKMANAGER=$(find "$SDK" -path '*/cmdline-tools/*/bin/sdkmanager' -type f | head -1)
+          echo "sdkmanager: $SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" --install "platforms;android-35" "build-tools;35.0.0"
 
       - name: Decode signing keystore
         if: steps.upstream.outputs.changed == 'true'
