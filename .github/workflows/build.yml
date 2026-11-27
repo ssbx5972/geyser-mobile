@@ -77,6 +77,19 @@ jobs:
           cp bootstrap/standalone/build/libs/Geyser-Standalone.jar "$GITHUB_WORKSPACE/app/src/main/assets/geyser.jar"
           echo "GEYSER_COMMIT=${{ steps.upstream.outputs.sha }}" >> "$GITHUB_ENV"
 
+      # The Android WebRTC library is built by hand and linked against the Java classes in the jar above: its
+      # JNI table names those classes, so an upstream bump silently breaks NetherNet (RakNet keeps working).
+      - name: Check NetherNet native binding matches Geyser
+        if: steps.upstream.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          WANTED=$(grep -m1 '^libdatachannel = ' geyser-src/gradle/libs.versions.toml | cut -d'"' -f2)
+          BUILT=$(grep -m1 '^LDS_VERSION=' scripts/build-libdatachannel-android.sh | cut -d'"' -f2)
+          echo "Geyser bundles libdatachannel-java $WANTED; the Android native is built for $BUILT"
+          if [ "${WANTED%%-*}" != "${BUILT%%-*}" ]; then
+            echo "::warning title=Rebuild the NetherNet native library::Geyser now bundles libdatachannel-java $WANTED, but app/src/main/jniLibs/arm64-v8a/libdatachannel-java.so was built against $BUILT. Run scripts/build-libdatachannel-android.sh and commit the new library, or NetherNet will fail to load on Android (RakNet is unaffected)."
+          fi
+
       - name: Set up Android SDK
         if: steps.upstream.outputs.changed == 'true'
         run: |

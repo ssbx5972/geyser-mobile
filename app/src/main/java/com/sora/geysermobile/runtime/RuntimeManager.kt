@@ -61,6 +61,14 @@ class RuntimeManager(private val context: Context) {
         dataDir.mkdirs()
         geyserDir.mkdirs()
 
+        // A build that carries a new runtime must not keep running the old one, and the marker alone does not
+        // replace the files: drop both halves so the extraction below rebuilds a coherent pair.
+        val installedVersion = if (installedMarker.isFile) installedMarker.readText().trim() else null
+        if (installedVersion != ASSET_VERSION) {
+            jarFile.delete()
+            jreDir.deleteRecursively()
+        }
+
         if (!File(jreDir, "bin/java").isFile) {
             onProgress("正在解压运行环境（约 60 秒）", 0)
             jreDir.deleteRecursively()
@@ -132,6 +140,10 @@ class RuntimeManager(private val context: Context) {
             "-Dfile.encoding=UTF-8",
             "-Duser.home=${geyserDir.absolutePath}",
             "-Djava.io.tmpdir=${geyserDir.absolutePath}/tmp",
+            // libdatachannel's Java binding first tries System.loadLibrary, then falls back to this property.
+            // Android keeps app libraries out of the JVM's default search path, so the fallback is the reliable one.
+            "-Dlibdatachannel.native.datachannel-java.path=" +
+                File(context.applicationInfo.nativeLibraryDir, "libdatachannel-java.so").absolutePath,
             "-jar", jarFile.absolutePath,
             "--nogui",
             "-c", configFile.absolutePath,
@@ -294,7 +306,11 @@ class RuntimeManager(private val context: Context) {
             bedrock:
               address: ${if (shareOnLan) "0.0.0.0" else "127.0.0.1"}
               port: $LOCAL_PORT
-              transport: raknet
+              # Bedrock 26.60+ dropped RakNet and only speaks NetherNet (WebRTC), while older clients only speak
+              # RakNet, so both are served: RakNet keeps UDP 19132 and NetherNet's built-in signaling takes TCP
+              # 19132, which leaves the WebRTC media port on the next one up.
+              transport: both
+              webrtc-port: ${LOCAL_PORT + 1}
             java:
               address: ${server.address}
               port: ${server.port}
@@ -322,7 +338,8 @@ class RuntimeManager(private val context: Context) {
 
     private companion object {
         const val MAIN_CLASS = "org.geysermc.geyser.platform.standalone.GeyserStandaloneBootstrap"
-        const val ASSET_VERSION = "3"
+        // Bump whenever assets/jre.zip or assets/geyser.jar changes so installed copies are replaced.
+        const val ASSET_VERSION = "4"
     }
 
     /** log4j writes ANSI colour sequences to the console; the log view shows plain text. */

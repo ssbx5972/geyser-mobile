@@ -7,12 +7,16 @@
 ## 工作原理
 
 ```
-我的世界基岩版（本机）
+我的世界基岩版（本机，26.59 及以前）
    ↓ UDP 127.0.0.1:19132（RakNet）
+我的世界基岩版（本机，26.60 起）
+   ↓ TCP 127.0.0.1:19132（NetherNet 信令）+ UDP 19133（WebRTC 媒体）
 App 内嵌 JVM 里的 Geyser（改了传输层和认证层）
    ↓ TCP
 Java 服务器
 ```
+
+两套传输同时开着（`transport: both`）：新版客户端只认 NetherNet，老版只认 RakNet，关掉任何一个都会有一批客户端连不上。
 
 APK 里打包了 Android 版 OpenJDK 21 和 Geyser，首次启动解压到应用私有目录，之后以子进程方式运行 `jre/bin/java -jar geyser.jar`。
 
@@ -20,7 +24,7 @@ APK 里打包了 Android 版 OpenJDK 21 和 Geyser，首次启动解压到应用
 
 | 问题 | 上游行为 | 本仓库的做法 |
 |---|---|---|
-| 基岩传输 | Geyser 2.12 默认 NetherNet（WebRTC），原生库没有 Android 版 | 新增 `transport: raknet`，纯 Java 网络栈 |
+| 基岩传输 | Geyser 2.12 默认 NetherNet（WebRTC），`libdatachannel-java` 的原生库没有 Android 版 | 自己用 NDK 编一份 `libdatachannel-java.so` 放进 `jniLibs`，并开 `transport: both`（见下） |
 | 账号 | 只支持 `online`/`offline`/`floodgate`，外置登录无法实现 | 新增 `auth-type: external`：账号由 App 认证后写入 `external-auth.json`，Geyser 只负责登录 |
 | 会话校验 | 写死 `sessionserver.mojang.com` | 外置账号通过自定义 `SessionService` 走服务商的 Yggdrasil 会话服务器 |
 
@@ -35,6 +39,8 @@ APK 里打包了 Android 版 OpenJDK 21 和 Geyser，首次启动解压到应用
 | `launcher/jvmexec.c` | 备用 JVM 启动器（见下） |
 | `app/src/main/assets/jre.zip` | 裁剪后的 Android OpenJDK 21（arm64） |
 | `app/src/main/assets/geyser.jar` | 补丁版 Geyser standalone |
+| `app/src/main/jniLibs/arm64-v8a/libdatachannel-java.so` | 自编的 NetherNet WebRTC 原生库（mbedTLS + libjuice + usrsctp） |
+| `scripts/build-libdatachannel-android.sh` | 上述原生库的可复现构建脚本 |
 
 ## 构建
 
@@ -53,6 +59,33 @@ cp bootstrap/standalone/build/libs/Geyser-Standalone.jar ../app/src/main/assets/
 cd ..
 ./gradlew :app:assembleRelease
 ```
+
+## NetherNet（基岩 26.60 起唯一支持的传输）
+
+基岩 26.60 起客户端不再用 RakNet，改走 NetherNet（WebRTC + HTTP 信令）。Geyser 早就支持，但它依赖的
+`dev.opencollab:libdatachannel-java-arch-detect` 里只有 Linux / macOS / Windows 的原生库，Android 上会报
+`Cannot identify the JVM's libc`，所以只能自己编一份。
+
+仓库里已经放好编译产物（`app/src/main/jniLibs/arm64-v8a/libdatachannel-java.so`），需要重编时：
+
+```bash
+ANDROID_NDK_ROOT=/path/to/android-ndk-r27d scripts/build-libdatachannel-android.sh
+```
+
+几个要点：
+
+- **JNI 表是从 Java 类生成的**，所以原生库必须和 Geyser 打包的那个 `libdatachannel-java` 版本同源。
+  脚本里 `LDS_COMMIT` 锁定了版本；CI 每次构建会比对 Geyser 的 `libs.versions.toml`，不一致会给出警告 annotation。
+  版本对不上时 NetherNet 加载失败（Geyser 会打 `NetherNet will not start!`），RakNet 仍然可用。
+- **TLS 用 mbedTLS 而不是 OpenSSL**：libdatachannel 两者都支持，而 mbedTLS 是纯 CMake，OpenSSL 的 Android 构建需要 make。
+  需要额外打开 `MBEDTLS_SSL_DTLS_SRTP`（默认关着），脚本里已经处理。上游自己是在 Docker 里用 OpenSSL 编的。
+- **加载方式**：`RuntimeManager` 给子进程加了
+  `-Dlibdatachannel.native.datachannel-java.path=<nativeLibraryDir>/libdatachannel-java.so`。
+  Java 侧先试 `System.loadLibrary`，失败后用这个属性 `System.load`，绕开 Android 把应用库排除在
+  `java.library.path` 之外的问题。
+- **端口**：RakNet 占 UDP `port`（19132），NetherNet 的内置信令占 TCP `port`（同一个 19132），
+  WebRTC 媒体另占 UDP `webrtc-port`（19133）。信令不需要 HTTPS，`https.certificate` 为空时 scheme 就是 `http://`。
+- **STUN**：默认开着，会去 STUN 服务器问自己的公网地址。局域网直连时走的是 host 候选，公网映射只作为额外候选。
 
 ## 自动跟随 Geyser 更新
 
@@ -81,7 +114,11 @@ cd ..
 | 项目 | 结果 |
 |---|---|
 | 启动代理 | ✅ `Started Geyser on UDP port 19132`，约 5 秒 |
-| 基岩端可达 | ✅ 本机与局域网都有 RakNet 应答，MOTD 透传 Java 服 |
+| 基岩端可达（RakNet，26.59 及以前） | ✅ 本机与局域网都有 RakNet 应答，MOTD 透传 Java 服 |
+| NetherNet 启动 | ✅ `Built-in signaling started on http://0.0.0.0:19132, with NetherNet on UDP port 19133`；TCP 19132、UDP 19132/19133 都已监听 |
+| NetherNet 信令探测 | ✅ 用 Geyser 自带的 `NetherNetHTTPClientSignaling.probe` 拿到 MOTD（`transportLayer=2`） |
+| WebRTC / DTLS / SCTP | ✅ 设备内起一对 `PeerConnection` 互通：ICE 完成、数据通道打开、消息送达 |
+| 真机 26.60+ 客户端进服 | ⏳ 待用 iOS 26.62 客户端实测（自造客户端过不了正版令牌校验，测不到这一步） |
 | 停止 | ✅ 点击「停止」后进程退出、端口释放 |
 | root | ❌ 不需要 |
 
@@ -110,5 +147,7 @@ cd ..
 
 - **正版登录需要自己的 Azure 应用 ID**：在 `gradle.properties` 里填 `msClientId=`，否则「正版」页签会提示未配置。
 - 基岩版客户端本身必须已登录 Xbox 账号，这是 Geyser 的硬性要求，与 Java 账号无关。
-- 只支持 arm64 设备；x86_64 需要另外一份 JRE。
+- 只支持 arm64 设备；x86_64 需要另外一份 JRE，也还需要一份 x86_64 的 `libdatachannel-java.so`。
 - Geyser 版本更新后需要重新同步 `geyser-fork/` 的补丁。
+- NetherNet 这条链目前验证到「信令 + 设备内 WebRTC/DTLS 互通」，还差一个真实的 26.60+ 客户端进服。
+  自造影音客户端卡在正版令牌校验（服务端 `validate-bedrock-login` 打开时要求 Xbox 令牌，真实客户端本来就有）。
