@@ -151,3 +151,8 @@ ANDROID_NDK_ROOT=/path/to/android-ndk-r27d scripts/build-libdatachannel-android.
 - Geyser 版本更新后需要重新同步 `geyser-fork/` 的补丁。
 - NetherNet 这条链目前验证到「信令 + 设备内 WebRTC/DTLS 互通」，还差一个真实的 26.60+ 客户端进服。
   自造影音客户端卡在正版令牌校验（服务端 `validate-bedrock-login` 打开时要求 Xbox 令牌，真实客户端本来就有）。
+
+## 关于本项目
+
+这个仓库的全部代码与文档——App、Geyser 补丁、NetherNet 原生库构建、CI 流程和这份 README——都是由 **AI（Claude Code）**
+在与项目主人的对话中完成的，人类负责提需求、决策和真机验收。
