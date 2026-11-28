@@ -154,8 +154,16 @@ jobs:
               --notes "Built from GeyserMC/Geyser@$SHA with patches/geyser-mobile.patch."
           fi
           echo "$SHA" > geyser-version.txt
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add geyser-version.txt
-          git commit -m "chore: follow Geyser master $SHORT" || echo "nothing to commit"
-          git push
+          # The file usually already names this commit (a forced rebuild, or a push that landed while this job
+          # was running), and pushing then only races whoever moved the branch. Only commit a real change, and
+          # rebase first so a push that did move it does not fail the job after the release went out.
+          if git diff --quiet -- geyser-version.txt; then
+            echo "geyser-version.txt already names $SHA; nothing to commit"
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add geyser-version.txt
+            git commit -m "chore: follow Geyser master $SHORT"
+            git pull --rebase --autostash
+            git push
+          fi
