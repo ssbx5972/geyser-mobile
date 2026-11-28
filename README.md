@@ -118,7 +118,7 @@ ANDROID_NDK_ROOT=/path/to/android-ndk-r27d scripts/build-libdatachannel-android.
 | NetherNet 启动 | ✅ `Built-in signaling started on http://0.0.0.0:19132, with NetherNet on UDP port 19133`；TCP 19132、UDP 19132/19133 都已监听 |
 | NetherNet 信令探测 | ✅ 用 Geyser 自带的 `NetherNetHTTPClientSignaling.probe` 拿到 MOTD（`transportLayer=2`） |
 | WebRTC / DTLS / SCTP | ✅ 设备内起一对 `PeerConnection` 互通：ICE 完成、数据通道打开、消息送达 |
-| 真机 26.60+ 客户端进服 | ⏳ 待用 iOS 26.62 客户端实测（自造客户端过不了正版令牌校验，测不到这一步） |
+| 真机 26.60+ 客户端进服 | ✅ 项目主人用真实新版客户端实测通过（自造客户端过不了正版令牌校验，这条路测不到这一步） |
 | 停止 | ✅ 点击「停止」后进程退出、端口释放 |
 | root | ❌ 不需要 |
 
@@ -149,8 +149,8 @@ ANDROID_NDK_ROOT=/path/to/android-ndk-r27d scripts/build-libdatachannel-android.
 - 基岩版客户端本身必须已登录 Xbox 账号，这是 Geyser 的硬性要求，与 Java 账号无关。
 - 只支持 arm64 设备；x86_64 需要另外一份 JRE，也还需要一份 x86_64 的 `libdatachannel-java.so`。
 - Geyser 版本更新后需要重新同步 `geyser-fork/` 的补丁。
-- NetherNet 这条链目前验证到「信令 + 设备内 WebRTC/DTLS 互通」，还差一个真实的 26.60+ 客户端进服。
-  自造影音客户端卡在正版令牌校验（服务端 `validate-bedrock-login` 打开时要求 Xbox 令牌，真实客户端本来就有）。
+- NetherNet 已用真实 26.60+ 客户端验收通过。以后要复现验证，能自动化的部分止步于信令探测和设备内
+  WebRTC/DTLS 互通：自造客户端过不了正版令牌校验（服务端 `validate-bedrock-login` 打开时要求 Xbox 令牌）。
 
 ## 关于本项目
 
