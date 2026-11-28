@@ -126,6 +126,13 @@ class ViaProxy(
                 lines.forEach { line ->
                     // ViaProxy colours its console; the log view shows plain text
                     log("ViaProxy | " + stripAnsiSequences(line))
+                    if (ONLINE_MODE_KICK in line) {
+                        log(
+                            "提示：这台 Java 服开了正版/外置验证，ViaProxy 没法替玩家完成登录，" +
+                                "所以老版本 + 需要验证的服务器要在这个服上装 ViaVersion（服务端），" +
+                                "或者改用微软账号并让 ViaProxy 自己登录。",
+                        )
+                    }
                 }
             }
         }, "viaproxy-log").apply { isDaemon = true }.start()
@@ -226,6 +233,9 @@ class ViaProxy(
         const val RELEASE_URL = "https://github.com/ViaVersion/ViaProxy/releases/download/v3.4.14/ViaProxy-3.4.14.jar"
         const val SHA256 = "2894bbfb2f4342f8fde887af6c689313efd5b0e46a8006775eea0e21e2948ab5"
         const val LOCAL_PORT = 25568
+
+        /** The line ViaProxy prints when the target server wants a login it cannot do with auth-method NONE. */
+        const val ONLINE_MODE_KICK = "is in online mode and requires a valid authentication mode"
 
         /**
          * GitHub's release CDN is unreachable from some networks while github.com itself answers, so the download
