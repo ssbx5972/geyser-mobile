@@ -87,6 +87,24 @@ ANDROID_NDK_ROOT=/path/to/android-ndk-r27d scripts/build-libdatachannel-android.
   WebRTC 媒体另占 UDP `webrtc-port`（19133）。信令不需要 HTTPS，`https.certificate` 为空时 scheme 就是 `http://`。
 - **STUN**：默认开着，会去 STUN 服务器问自己的公网地址。局域网直连时走的是 host 候选，公网映射只作为额外候选。
 
+## 选择代理（Geyser）版本
+
+Geyser 每个版本只对应**一个 Java 版本 + 一段基岩版本**（源码原话：`We only ever support one version for Java Edition`），
+所以「代理版本」实际上决定了玩家要用哪一版基岩客户端——基岩版不能像 Java 那样跨版本连。
+
+| 代理版本 | Java | 基岩 |
+|---|---|---|
+| 内置版本（推荐） | 26.3 | 26.40 – 26.66（NetherNet + RakNet） |
+| Geyser 2.9.5 | 1.21.11 | 1.21.130 – 26.10 |
+| Geyser 2.7.2 | 1.21.5 | 1.21.90 |
+| Geyser 2.4.4 | 1.21 | 1.20.80 – 1.21.44 |
+| Geyser 2.1.0 | 1.19.4 | 1.19.40 – 1.19.81 |
+
+- 只有内置版本带本仓库的补丁：双传输（NetherNet/RakNet）和离线/正版/外置三种登录。
+  官方版本只认 online/offline，选外置账号启动会被直接拒绝并给出提示。
+- 官方版本按需从 Geyser 自己的构建服务下载（`download.geysermc.org`，带 sha256 校验），缓存后不再重复下载。
+- 这些 Java/基岩版本是从各自 jar 的 `GameProtocol` / `MinecraftCodec` 里读出来的，不是猜的。
+
 ## 老版本 Java 服务器（ViaProxy）
 
 Geyser 只按一个 Java 协议版本说话（当前是 26.3），所以连 1.18.2 这类老服务器时握手直接被拒。App 里的

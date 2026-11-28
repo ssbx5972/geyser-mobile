@@ -2,11 +2,16 @@ package com.sora.geysermobile.runtime
 
 import android.content.Context
 import com.google.gson.JsonObject
+import com.google.gson.JsonParser
 import com.sora.geysermobile.data.Account
 import com.sora.geysermobile.data.AuthKind
+import com.sora.geysermobile.data.GeyserBuild
 import com.sora.geysermobile.data.JavaVersions
 import com.sora.geysermobile.data.LOCAL_PORT
 import com.sora.geysermobile.data.Server
+import com.sora.geysermobile.data.geyserBuildFor
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -14,6 +19,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipInputStream
 
@@ -36,6 +42,13 @@ class RuntimeManager(private val context: Context) {
     private val installedMarker = File(dataDir, ".installed")
 
     private var process: Process? = null
+
+    /** Geyser builds taken from Geyser's own build service, kept between starts. */
+    private val buildsDir = File(dataDir, "geyser-builds")
+    private val http = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(120, TimeUnit.SECONDS)
+        .build()
 
     /** Only runs when the selected server asks for an older Java version than Geyser speaks. */
     private val viaProxy = ViaProxy(
@@ -133,9 +146,33 @@ class RuntimeManager(private val context: Context) {
 
     /** Writes config.yml and external-auth.json, then starts the JVM. */
     @Synchronized
-    fun start(server: Server, account: Account, shareOnLan: Boolean, heapMb: Int = 512): Boolean {
+    fun start(
+        server: Server,
+        account: Account,
+        shareOnLan: Boolean,
+        geyserBuildId: String = GeyserBuild.BUILTIN,
+        heapMb: Int = 512,
+    ): Boolean {
         if (process != null) return false
         if (!isInstalled()) throw IllegalStateException("运行环境还没有准备好")
+
+        val build = geyserBuildFor(geyserBuildId)
+        // An official build knows online and offline only: the external (Yggdrasil) login is one of our patches.
+        if (!build.isBuiltin && account.kind == AuthKind.YGGDRASIL) {
+            appendLog("${build.label} 不支持外置登录，请在服务器设置里改用内置版本，或换成正版/离线账号")
+            return false
+        }
+        val authType = when {
+            build.isBuiltin -> "external"
+            account.kind == AuthKind.MICROSOFT -> "online"
+            else -> "offline"
+        }
+        val activeJar = if (build.isBuiltin) {
+            jarFile
+        } else {
+            appendLog("使用 ${build.label}：${build.javaVersion}，${build.bedrockVersions}")
+            ensureBuildJar(build) ?: return false
+        }
 
         // A server older than the protocol Geyser speaks is reached through ViaProxy, which translates for it
         val javaAddress: String
@@ -153,7 +190,7 @@ class RuntimeManager(private val context: Context) {
             javaPort = server.port
         }
 
-        writeConfig(server, shareOnLan, javaAddress, javaPort)
+        writeConfig(server, shareOnLan, javaAddress, javaPort, build, authType)
         writeAccount(account)
         File(geyserDir, "tmp").mkdirs()
         _log.value = emptyList()
@@ -169,7 +206,7 @@ class RuntimeManager(private val context: Context) {
             // Android keeps app libraries out of the JVM's default search path, so the fallback is the reliable one.
             "-Dlibdatachannel.native.datachannel-java.path=" +
                 File(context.applicationInfo.nativeLibraryDir, "libdatachannel-java.so").absolutePath,
-            "-jar", jarFile.absolutePath,
+            "-jar", activeJar.absolutePath,
             "--nogui",
             "-c", configFile.absolutePath,
         )
@@ -326,12 +363,20 @@ class RuntimeManager(private val context: Context) {
         return rootAvailable
     }
 
-    private fun writeConfig(server: Server, shareOnLan: Boolean, javaAddress: String, javaPort: Int) {
+    private fun writeConfig(
+        server: Server,
+        shareOnLan: Boolean,
+        javaAddress: String,
+        javaPort: Int,
+        build: GeyserBuild,
+        authType: String,
+    ) {
+        val address = if (shareOnLan) "0.0.0.0" else "127.0.0.1"
         // Only the keys this app changes are written; Geyser fills the rest with its defaults and rewrites the file.
-        configFile.writeText(
+        val yaml = if (build.isBuiltin) {
             """
             bedrock:
-              address: ${if (shareOnLan) "0.0.0.0" else "127.0.0.1"}
+              address: $address
               port: $LOCAL_PORT
               # Bedrock 26.60+ dropped RakNet and only speaks NetherNet (WebRTC), while older clients only speak
               # RakNet, so both are served: RakNet keeps UDP 19132 and NetherNet's built-in signaling takes TCP
@@ -341,12 +386,126 @@ class RuntimeManager(private val context: Context) {
             java:
               address: $javaAddress
               port: $javaPort
-              auth-type: external
+              auth-type: $authType
               external-auth-file: external-auth.json
             gameplay:
               server-name: 间歇泉
             """.trimIndent()
-        )
+        } else {
+            // An official build reads "java" on the versions we offer, and "remote" on the oldest ones; it ignores
+            // the other key, and ignores ours (transport, external auth). Both are written so one config serves all.
+            """
+            bedrock:
+              address: $address
+              port: $LOCAL_PORT
+              server-name: 间歇泉
+            java:
+              address: $javaAddress
+              port: $javaPort
+              auth-type: $authType
+            remote:
+              address: $javaAddress
+              port: $javaPort
+              auth-type: $authType
+            gameplay:
+              server-name: 间歇泉
+            """.trimIndent()
+        }
+        configFile.writeText(yaml)
+    }
+
+    /**
+     * Makes sure the jar for an official [build] is on disk, taking it from Geyser's build service, which is also
+     * where the digest comes from. Returns the jar, or null when it could not be fetched.
+     */
+    private fun ensureBuildJar(build: GeyserBuild): File? {
+        val target = File(buildsDir, "geyser-${build.id}.jar")
+        if (target.isFile && target.length() > 1_000_000) return target
+        buildsDir.mkdirs()
+        appendLog("正在向 Geyser 官方构建服务查询 ${build.id}…")
+        val meta = try {
+            http.newCall(
+                Request.Builder().url("$BUILDS_URL/${build.id}/builds").build(),
+            ).execute().use { response ->
+                if (!response.isSuccessful) {
+                    appendLog("查询失败（HTTP ${response.code}）")
+                    return null
+                }
+                JsonParser.parseString(response.body?.string().orEmpty()).asJsonObject
+            }
+        } catch (e: Exception) {
+            appendLog("查询失败：${e.message}")
+            return null
+        }
+        val newest = meta.getAsJsonArray("builds").lastOrNull()?.asJsonObject ?: return null
+        val number = newest.get("build").asInt
+        val download = newest.getAsJsonObject("downloads").getAsJsonObject("standalone")
+        val sha256 = download.get("sha256")?.takeIf { !it.isJsonNull }?.asString
+        val url = "$BUILDS_URL/${build.id}/builds/$number/downloads/standalone"
+
+        appendLog("正在下载 Geyser ${build.id}（构建 $number）…")
+        val part = File(buildsDir, "geyser-${build.id}.jar.part")
+        try {
+            http.newCall(Request.Builder().url(url).build()).execute().use { response ->
+                if (!response.isSuccessful) {
+                    appendLog("下载失败（HTTP ${response.code}）")
+                    return null
+                }
+                val body = response.body ?: return null
+                val total = body.contentLength()
+                part.outputStream().use { out ->
+                    body.byteStream().use { input ->
+                        val buffer = ByteArray(64 * 1024)
+                        var written = 0L
+                        var lastPercent = -10
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            out.write(buffer, 0, read)
+                            written += read
+                            if (total > 0) {
+                                val percent = (written * 100 / total).toInt()
+                                if (percent >= lastPercent + 10) {
+                                    appendLog("下载 Geyser ${build.id} $percent%")
+                                    lastPercent = percent
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            appendLog("下载失败：${e.message}")
+            part.delete()
+            return null
+        }
+        if (sha256 != null) {
+            val actual = runCatching { sha256Of(part) }.getOrNull()
+            if (actual != sha256) {
+                appendLog("下载校验失败（sha256=$actual）")
+                part.delete()
+                return null
+            }
+        }
+        if (!part.renameTo(target)) {
+            part.copyTo(target, overwrite = true)
+            part.delete()
+        }
+        appendLog("Geyser ${build.id} 已就绪")
+        return target
+    }
+
+    private fun sha256Of(file: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                md.update(buffer, 0, read)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
     }
 
     private fun writeAccount(account: Account) {
@@ -367,6 +526,9 @@ class RuntimeManager(private val context: Context) {
         const val MAIN_CLASS = "org.geysermc.geyser.platform.standalone.GeyserStandaloneBootstrap"
         // Bump whenever assets/jre.zip or assets/geyser.jar changes so installed copies are replaced.
         const val ASSET_VERSION = "4"
+
+        /** Geyser's own build service, where official builds and their digests live. */
+        private const val BUILDS_URL = "https://download.geysermc.org/v2/projects/geyser/versions"
     }
 
     /** log4j writes ANSI colour sequences to the console; the log view shows plain text. */

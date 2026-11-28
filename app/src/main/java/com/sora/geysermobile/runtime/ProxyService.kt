@@ -47,7 +47,12 @@ class ProxyService : Service() {
             // main thread
             Thread({
                 val started = runCatching {
-                    app.runtime.start(server, account, shareOnLan = app.store.shareOnLan)
+                    app.runtime.start(
+                        server,
+                        account,
+                        shareOnLan = app.store.shareOnLan,
+                        geyserBuildId = app.store.geyserBuildId,
+                    )
                 }.getOrDefault(false)
                 // Do not keep a "running" notification on screen when the JVM never came up
                 if (!started) stopSelf()

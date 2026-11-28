@@ -103,5 +103,37 @@ object JavaVersions {
         choices.firstOrNull { it.first == version }?.second ?: version
 }
 
+/**
+ * A Geyser build the app can run.
+ *
+ * Geyser binds one Java version to one range of Bedrock versions, so choosing a build also chooses which Bedrock
+ * client can connect: an old build only speaks to an old client. Only [BUILTIN] is patched (NetherNet, RakNet and
+ * the three account kinds); the rest are downloaded from Geyser's own build service and know online/offline only.
+ */
+data class GeyserBuild(
+    val id: String,
+    val label: String,
+    val javaVersion: String,
+    val bedrockVersions: String,
+) {
+    val isBuiltin: Boolean get() = id == BUILTIN
+
+    companion object {
+        const val BUILTIN = "builtin"
+    }
+}
+
+/** Newest first. The Java and Bedrock columns are read out of each jar's own codec classes. */
+val GEYSER_BUILDS: List<GeyserBuild> = listOf(
+    GeyserBuild(GeyserBuild.BUILTIN, "内置版本（推荐）", "Java 26.3", "基岩 26.40 – 26.66"),
+    GeyserBuild("2.9.5", "Geyser 2.9.5", "Java 1.21.11", "基岩 1.21.130 – 26.10"),
+    GeyserBuild("2.7.2", "Geyser 2.7.2", "Java 1.21.5", "基岩 1.21.90"),
+    GeyserBuild("2.4.4", "Geyser 2.4.4", "Java 1.21", "基岩 1.20.80 – 1.21.44"),
+    GeyserBuild("2.1.0", "Geyser 2.1.0", "Java 1.19.4", "基岩 1.19.40 – 1.19.81"),
+)
+
+fun geyserBuildFor(id: String?): GeyserBuild =
+    GEYSER_BUILDS.firstOrNull { it.id == id } ?: GEYSER_BUILDS.first()
+
 /** Where the local Bedrock client should connect. */
 const val LOCAL_PORT = 19132

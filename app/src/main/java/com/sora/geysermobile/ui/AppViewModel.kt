@@ -12,6 +12,7 @@ import com.sora.geysermobile.auth.MicrosoftAuth
 import com.sora.geysermobile.data.Account
 import com.sora.geysermobile.data.AuthKind
 import com.sora.geysermobile.data.Server
+import com.sora.geysermobile.data.geyserBuildFor
 import com.sora.geysermobile.runtime.ProxyService
 import kotlinx.coroutines.launch
 
@@ -26,6 +27,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     var selectedAccount by mutableStateOf(store.selectedAccount); private set
     var selectedServer by mutableStateOf(store.selectedServer); private set
     var shareOnLan by mutableStateOf(store.shareOnLan); private set
+    var geyserBuild by mutableStateOf(geyserBuildFor(store.geyserBuildId)); private set
 
     var preparing by mutableStateOf(false); private set
     var prepareMessage by mutableStateOf(""); private set
@@ -62,6 +64,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         selectedAccount = store.selectedAccount
         selectedServer = store.selectedServer
         shareOnLan = store.shareOnLan
+        geyserBuild = geyserBuildFor(store.geyserBuildId)
     }
 
     fun selectAccount(account: Account) {
@@ -98,6 +101,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateShareOnLan(share: Boolean) {
         store.shareOnLan = share
+        refresh()
+    }
+
+    fun updateGeyserBuild(id: String) {
+        store.geyserBuildId = id
         refresh()
     }
 

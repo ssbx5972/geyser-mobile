@@ -39,6 +39,11 @@ class Store(context: Context) {
         get() = prefs.getBoolean(KEY_LAN, false)
         set(value) = prefs.edit().putBoolean(KEY_LAN, value).apply()
 
+    /** Id from [GEYSER_BUILDS]; decides the Java version served and the Bedrock client that can join. */
+    var geyserBuildId: String
+        get() = prefs.getString(KEY_BUILD, GeyserBuild.BUILTIN) ?: GeyserBuild.BUILTIN
+        set(value) = prefs.edit().putString(KEY_BUILD, value).apply()
+
     val selectedAccount: Account?
         get() = accounts.firstOrNull { it.id == selectedAccountId } ?: accounts.firstOrNull()
 
@@ -80,5 +85,6 @@ class Store(context: Context) {
         const val KEY_ACCOUNT = "selected_account"
         const val KEY_SERVER = "selected_server"
         const val KEY_LAN = "share_on_lan"
+        const val KEY_BUILD = "geyser_build"
     }
 }

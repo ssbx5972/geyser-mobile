@@ -36,6 +36,7 @@ import androidx.compose.material.icons.filled.Lan
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Subject
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -83,6 +84,7 @@ import com.sora.geysermobile.auth.MicrosoftAuth
 import com.sora.geysermobile.auth.YggdrasilAuth
 import com.sora.geysermobile.data.Account
 import com.sora.geysermobile.data.AuthKind
+import com.sora.geysermobile.data.GEYSER_BUILDS
 import com.sora.geysermobile.data.JavaVersions
 import com.sora.geysermobile.data.LOCAL_PORT
 import com.sora.geysermobile.data.Server
@@ -185,6 +187,7 @@ private fun ConnectScreen(vm: AppViewModel) {
     val running by vm.running.collectAsStateWithLifecycle()
     var showServerDialog by remember { mutableStateOf(false) }
     var showServerPicker by remember { mutableStateOf(false) }
+    var showBuildPicker by remember { mutableStateOf(false) }
 
     Column(
         Modifier.fillMaxSize().padding(horizontal = 16.dp),
@@ -240,6 +243,19 @@ private fun ConnectScreen(vm: AppViewModel) {
                 },
                 colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.surface),
             )
+            HorizontalDivider()
+            // Geyser binds one Java version to one range of Bedrock versions, so this also picks which Bedrock
+            // client can join — the player has to match it.
+            ListItem(
+                headlineContent = { Text("代理版本") },
+                supportingContent = {
+                    Text("${vm.geyserBuild.javaVersion} · ${vm.geyserBuild.bedrockVersions}")
+                },
+                leadingContent = { Icon(Icons.Filled.Tune, null) },
+                trailingContent = { TextButton(onClick = { showBuildPicker = true }) { Text(vm.geyserBuild.label) } },
+                colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.surface),
+                modifier = Modifier.clickable { showBuildPicker = true },
+            )
         }
 
         Button(
@@ -292,6 +308,45 @@ private fun ConnectScreen(vm: AppViewModel) {
             },
             onPick = { id -> vm.servers.firstOrNull { it.id == id }?.let(vm::selectServer); showServerPicker = false },
             onCreate = { showServerPicker = false; showServerDialog = true },
+        )
+    }
+
+    if (showBuildPicker) {
+        AlertDialog(
+            onDismissRequest = { showBuildPicker = false },
+            title = { Text("代理版本") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        "Geyser 的每个版本只对应一个 Java 版本和一段基岩版本，换版本就等于换客户端：" +
+                            "选老版本后，玩家必须用对应版本的基岩版才能进。只有内置版本支持外置（LittleSkin）登录。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    GEYSER_BUILDS.forEach { build ->
+                        TextButton(
+                            onClick = {
+                                vm.updateGeyserBuild(build.id)
+                                showBuildPicker = false
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(Modifier.fillMaxWidth()) {
+                                Text(
+                                    (if (build.id == vm.geyserBuild.id) "✓ " else "") + build.label,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                )
+                                Text(
+                                    "${build.javaVersion} · ${build.bedrockVersions}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showBuildPicker = false }) { Text("关闭") } },
         )
     }
 }
