@@ -67,8 +67,40 @@ data class Server(
     val label: String,
     val address: String,
     val port: Int = 25565,
+    /**
+     * Java version to reach the server through ViaProxy with, or null to connect to Geyser's own protocol directly.
+     * Servers older than the version Geyser speaks (1.18.2 against 26.3 today) only work through the proxy.
+     */
+    val javaVersion: String? = null,
 ) {
     val display: String get() = if (port == 25565) address else "$address:$port"
+
+    /** Second line in the server list, so an old server does not look like it was set up wrong. */
+    val subtitle: String
+        get() = javaVersion?.let { JavaVersions.labelFor(it) } ?: display
+}
+
+/** The versions the compatibility proxy is offered for. */
+object JavaVersions {
+    /** Let ViaProxy read the version off the server's own status ping. */
+    const val AUTO = "auto"
+
+    /** Null first: that is "no proxy", which is right for every current server. */
+    val choices: List<Pair<String?, String>> = listOf(
+        null to "直接连接（默认）",
+        AUTO to "自动检测",
+        "1.8.9" to "1.8.9",
+        "1.12.2" to "1.12.2",
+        "1.16.5" to "1.16.5",
+        "1.18.2" to "1.18.2",
+        "1.19.4" to "1.19.4",
+        "1.20.4" to "1.20.4",
+        "1.21.4" to "1.21.4",
+        "1.21.8" to "1.21.8",
+    )
+
+    fun labelFor(version: String): String =
+        choices.firstOrNull { it.first == version }?.second ?: version
 }
 
 /** Where the local Bedrock client should connect. */

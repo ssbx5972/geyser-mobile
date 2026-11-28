@@ -4,6 +4,7 @@ import android.content.Context
 import com.google.gson.JsonObject
 import com.sora.geysermobile.data.Account
 import com.sora.geysermobile.data.AuthKind
+import com.sora.geysermobile.data.JavaVersions
 import com.sora.geysermobile.data.LOCAL_PORT
 import com.sora.geysermobile.data.Server
 import kotlinx.coroutines.Dispatchers
@@ -35,6 +36,14 @@ class RuntimeManager(private val context: Context) {
     private val installedMarker = File(dataDir, ".installed")
 
     private var process: Process? = null
+
+    /** Only runs when the selected server asks for an older Java version than Geyser speaks. */
+    private val viaProxy = ViaProxy(
+        jreDir = jreDir,
+        directory = File(dataDir, "viaproxy"),
+        nativeLibraryDir = context.applicationInfo.nativeLibraryDir,
+        log = ::appendLog,
+    )
 
     private val _log = MutableStateFlow<List<String>>(emptyList())
     val log: StateFlow<List<String>> = _log.asStateFlow()
@@ -128,7 +137,23 @@ class RuntimeManager(private val context: Context) {
         if (process != null) return false
         if (!isInstalled()) throw IllegalStateException("运行环境还没有准备好")
 
-        writeConfig(server, shareOnLan)
+        // A server older than the protocol Geyser speaks is reached through ViaProxy, which translates for it
+        val javaAddress: String
+        val javaPort: Int
+        val javaVersion = server.javaVersion
+        if (javaVersion != null) {
+            appendLog("老版本兼容：以 ${JavaVersions.labelFor(javaVersion)} 连接，经由 ViaProxy 转发")
+            if (!viaProxy.prepare { percent -> appendLog("下载 ViaProxy $percent%") }) return false
+            if (!viaProxy.start(server, javaVersion)) return false
+            javaAddress = "127.0.0.1"
+            javaPort = viaProxy.port
+            appendLog("ViaProxy 已在 127.0.0.1:$javaPort 就绪")
+        } else {
+            javaAddress = server.address
+            javaPort = server.port
+        }
+
+        writeConfig(server, shareOnLan, javaAddress, javaPort)
         writeAccount(account)
         File(geyserDir, "tmp").mkdirs()
         _log.value = emptyList()
@@ -211,6 +236,8 @@ class RuntimeManager(private val context: Context) {
 
     @Synchronized
     fun stop() {
+        // Its process outlives the JVM it was started for otherwise, and the next start would fail to bind
+        viaProxy.stop()
         val current = process
         if (current != null) {
             appendLog("正在停止…")
@@ -299,7 +326,7 @@ class RuntimeManager(private val context: Context) {
         return rootAvailable
     }
 
-    private fun writeConfig(server: Server, shareOnLan: Boolean) {
+    private fun writeConfig(server: Server, shareOnLan: Boolean, javaAddress: String, javaPort: Int) {
         // Only the keys this app changes are written; Geyser fills the rest with its defaults and rewrites the file.
         configFile.writeText(
             """
@@ -312,8 +339,8 @@ class RuntimeManager(private val context: Context) {
               transport: both
               webrtc-port: ${LOCAL_PORT + 1}
             java:
-              address: ${server.address}
-              port: ${server.port}
+              address: $javaAddress
+              port: $javaPort
               auth-type: external
               external-auth-file: external-auth.json
             gameplay:

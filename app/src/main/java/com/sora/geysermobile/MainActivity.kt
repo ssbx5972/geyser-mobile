@@ -83,6 +83,7 @@ import com.sora.geysermobile.auth.MicrosoftAuth
 import com.sora.geysermobile.auth.YggdrasilAuth
 import com.sora.geysermobile.data.Account
 import com.sora.geysermobile.data.AuthKind
+import com.sora.geysermobile.data.JavaVersions
 import com.sora.geysermobile.data.LOCAL_PORT
 import com.sora.geysermobile.data.Server
 import com.sora.geysermobile.ui.AppViewModel
@@ -285,7 +286,10 @@ private fun ConnectScreen(vm: AppViewModel) {
         PickerDialog(
             title = "选择服务器",
             onDismiss = { showServerPicker = false },
-            options = vm.servers.map { it.id to "${it.label}  ${it.display}" },
+            options = vm.servers.map { server ->
+                val version = server.javaVersion?.let { "  ·  Java ${JavaVersions.labelFor(it)}" } ?: ""
+                server.id to "${server.label}  ${server.display}$version"
+            },
             onPick = { id -> vm.servers.firstOrNull { it.id == id }?.let(vm::selectServer); showServerPicker = false },
             onCreate = { showServerPicker = false; showServerDialog = true },
         )
@@ -379,6 +383,8 @@ private fun ServerDialog(existing: Server?, onDismiss: () -> Unit, onSave: (Serv
     var label by remember { mutableStateOf(existing?.label ?: "") }
     var address by remember { mutableStateOf(existing?.address ?: "") }
     var port by remember { mutableStateOf((existing?.port ?: 25565).toString()) }
+    var javaVersion by remember { mutableStateOf(existing?.javaVersion) }
+    var choosingVersion by remember { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -408,6 +414,23 @@ private fun ServerDialog(existing: Server?, onDismiss: () -> Unit, onSave: (Serv
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.fillMaxWidth(),
                 )
+                // Geyser speaks one Java protocol version; anything older has to go through ViaProxy
+                HorizontalDivider()
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Java 版本", style = MaterialTheme.typography.labelMedium)
+                        Text(
+                            javaVersion?.let { JavaVersions.labelFor(it) } ?: "直接连接（默认）",
+                            style = MaterialTheme.typography.bodyLarge,
+                        )
+                    }
+                    TextButton(onClick = { choosingVersion = true }) { Text("更改") }
+                }
+                Text(
+                    "只有老服务器（例如 1.18.2）才需要改这个：选了具体版本后，连接会先经过内置的 ViaProxy 转协议，首次使用需下载约 47MB。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         },
         confirmButton = {
@@ -420,6 +443,7 @@ private fun ServerDialog(existing: Server?, onDismiss: () -> Unit, onSave: (Serv
                             label = label.ifBlank { address },
                             address = address.trim(),
                             port = port.toIntOrNull() ?: 25565,
+                            javaVersion = javaVersion,
                         )
                     )
                 },
@@ -427,6 +451,32 @@ private fun ServerDialog(existing: Server?, onDismiss: () -> Unit, onSave: (Serv
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
     )
+
+    if (choosingVersion) {
+        AlertDialog(
+            onDismissRequest = { choosingVersion = false },
+            title = { Text("Java 版本") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    JavaVersions.choices.forEach { (value, name) ->
+                        TextButton(
+                            onClick = {
+                                javaVersion = value
+                                choosingVersion = false
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                if (value == javaVersion) "✓ $name" else name,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { choosingVersion = false }) { Text("关闭") } },
+        )
+    }
 }
 
 @Composable

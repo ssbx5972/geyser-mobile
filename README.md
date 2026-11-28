@@ -87,6 +87,20 @@ ANDROID_NDK_ROOT=/path/to/android-ndk-r27d scripts/build-libdatachannel-android.
   WebRTC 媒体另占 UDP `webrtc-port`（19133）。信令不需要 HTTPS，`https.certificate` 为空时 scheme 就是 `http://`。
 - **STUN**：默认开着，会去 STUN 服务器问自己的公网地址。局域网直连时走的是 host 候选，公网映射只作为额外候选。
 
+## 老版本 Java 服务器（ViaProxy）
+
+Geyser 只按一个 Java 协议版本说话（当前是 26.3），所以连 1.18.2 这类老服务器时握手直接被拒。App 里的
+「Java 服务器 → Java 版本」就是为这个准备的：选了具体版本后，启动时会先用同一个 JRE 拉起
+[ViaProxy](https://github.com/ViaVersion/ViaProxy)（ViaVersion 官方的独立代理，内含 ViaBackwards/ViaRewind），
+Geyser 连本机的 `127.0.0.1:25568`，ViaProxy 再按选定的版本连真正的服务器。
+
+- 默认「直接连接」，不经过代理；只有显式选了版本才会启动它。
+- jar 不塞进 APK（47MB，多数人用不上）：第一次选老版本时按需下载到私有目录，带 sha256 校验；
+  GitHub 的下载 CDN 在部分网络下不通，会退到 `gh-proxy.com` 镜像。
+- 用的是 ViaProxy 的主类而不是 `-jar`：jar 里的 `Launcher-Agent-Class` 在本 App 的 JVM 上加载失败
+  （`error loading java agent`），走 `-cp` 方式启动完全一样。
+- 已经验证：Geyser → ViaProxy → 一个本地 1.18.2 服务端，Bedrock 端 ping 回来的 MOTD 正确变成那台服务器的 MOTD。
+
 ## 自动跟随 Geyser 更新
 
 `.github/workflows/build.yml` 每天查一次 Geyser 的 `master` 提交：
