@@ -126,11 +126,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     /** Returns the account to use, or null when the login has expired and the player has to sign in again. */
     private suspend fun refreshIfExpiring(account: Account): Account? {
         if (account.kind != AuthKind.MICROSOFT) return account
-        val clientId = BuildConfig.MS_CLIENT_ID
-        if (clientId.isBlank() || account.refreshToken == null) return account
+        if (account.refreshToken == null) return account
         if (account.expiresAt - System.currentTimeMillis() > 5 * 60_000L) return account
         return try {
-            MicrosoftAuth.refresh(clientId, account)
+            MicrosoftAuth.refresh(account)
         } catch (e: Exception) {
             error = "正版登录已过期，请在「账号」页重新登录：${e.message}"
             null

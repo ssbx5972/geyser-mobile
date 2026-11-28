@@ -21,6 +21,10 @@ import java.util.concurrent.TimeUnit
  *
  * Device code rather than a WebView: it works with any browser, survives the phone switching apps, and keeps the
  * password out of the app entirely.
+ *
+ * The OAuth half goes through the launcher's own client id on the legacy live.com endpoints. An app registered in
+ * Entra cannot be used instead: Minecraft Services refuses an unapproved registration with "Invalid app
+ * registration" even when the whole chain succeeds, and getting one approved takes a Mojang review.
  */
 object MicrosoftAuth {
 
@@ -29,9 +33,11 @@ object MicrosoftAuth {
         .readTimeout(30, TimeUnit.SECONDS)
         .build()
 
-    private const val SCOPE = "XboxLive.signin offline_access"
-    private const val DEVICE_CODE_URL = "https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode"
-    private const val TOKEN_URL = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token"
+    /** The official launcher's public client id. */
+    private const val CLIENT_ID = "00000000402b5328"
+    private const val SCOPE = "service::user.auth.xboxlive.com::MBI_SSL"
+    private const val DEVICE_CODE_URL = "https://login.live.com/oauth20_connect.srf"
+    private const val TOKEN_URL = "https://login.live.com/oauth20_token.srf"
 
     data class DeviceCode(
         val userCode: String,
@@ -42,10 +48,11 @@ object MicrosoftAuth {
     )
 
     /** Asks Microsoft for a code the player types into the browser. */
-    suspend fun requestDeviceCode(clientId: String): DeviceCode = withContext(Dispatchers.IO) {
+    suspend fun requestDeviceCode(): DeviceCode = withContext(Dispatchers.IO) {
         val body = FormBody.Builder()
-            .add("client_id", clientId)
+            .add("client_id", CLIENT_ID)
             .add("scope", SCOPE)
+            .add("response_type", "device_code")
             .build()
         val response = post(DEVICE_CODE_URL, body)
         DeviceCode(
@@ -61,7 +68,7 @@ object MicrosoftAuth {
      * Polls until the player has finished the browser step, then completes the Xbox and Minecraft chain.
      * Cancellation (closing the dialog) simply stops polling.
      */
-    suspend fun awaitAccount(clientId: String, code: DeviceCode): Account = withContext(Dispatchers.IO) {
+    suspend fun awaitAccount(code: DeviceCode): Account = withContext(Dispatchers.IO) {
         val deadline = System.currentTimeMillis() + code.expiresInSeconds * 1000L
         var interval = code.intervalSeconds.coerceAtLeast(1)
         var oauth: JsonObject? = null
@@ -70,7 +77,7 @@ object MicrosoftAuth {
             delay(interval * 1000L)
             val body = FormBody.Builder()
                 .add("grant_type", "urn:ietf:params:oauth:grant-type:device_code")
-                .add("client_id", clientId)
+                .add("client_id", CLIENT_ID)
                 .add("device_code", code.deviceCode)
                 .build()
             try {
@@ -107,12 +114,13 @@ object MicrosoftAuth {
      * Renews a Minecraft token from the stored Microsoft refresh token, so the player does not have to repeat the
      * device code flow every day (Minecraft tokens live 24 hours).
      */
-    suspend fun refresh(clientId: String, account: Account): Account = withContext(Dispatchers.IO) {
+    suspend fun refresh(account: Account): Account = withContext(Dispatchers.IO) {
         val refreshToken = account.refreshToken ?: throw IOException("没有可用的刷新令牌，请重新登录")
         val body = FormBody.Builder()
             .add("grant_type", "refresh_token")
-            .add("client_id", clientId)
+            .add("client_id", CLIENT_ID)
             .add("refresh_token", refreshToken)
+            .add("scope", SCOPE)
             .build()
         val oauth = try {
             post(TOKEN_URL, body)
@@ -229,7 +237,8 @@ object MicrosoftAuth {
     }
 
     private fun post(url: String, form: FormBody): JsonObject {
-        val request = Request.Builder().url(url).post(form).build()
+        // live.com answers form encoded unless asked for JSON, both for tokens and for "not yet" errors
+        val request = Request.Builder().url(url).header("Accept", "application/json").post(form).build()
         client.newCall(request).execute().use { response ->
             val text = response.body?.string().orEmpty()
             val json = runCatching { JsonParser.parseString(text).asJsonObject }.getOrNull()

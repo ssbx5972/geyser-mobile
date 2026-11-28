@@ -145,7 +145,10 @@ ANDROID_NDK_ROOT=/path/to/android-ndk-r27d scripts/build-libdatachannel-android.
 
 ## 已知限制
 
-- **正版登录需要自己的 Azure 应用 ID**：在 `gradle.properties` 里填 `msClientId=`，否则「正版」页签会提示未配置。
+- **正版登录走官方启动器的 client id**（`00000000402b5328`，`login.live.com` 老式设备码流程）。原因是
+  Minecraft Services 只接受被 Mojang 批准过的 Azure 应用：自己注册的应用即使整条 OAuth → Xbox → XSTS 链都成功，
+  最后一步 `login_with_xbox` 也会 403 `Invalid app registration`，要先去
+  <https://aka.ms/mce-reviewappid> 提交应用 ID 等审核。想换成自己的应用，需要连同 OAuth 端点一起改回 Entra v2。
 - 基岩版客户端本身必须已登录 Xbox 账号，这是 Geyser 的硬性要求，与 Java 账号无关。
 - 只支持 arm64 设备；x86_64 需要另外一份 JRE，也还需要一份 x86_64 的 `libdatachannel-java.so`。
 - Geyser 版本更新后需要重新同步 `geyser-fork/` 的补丁。

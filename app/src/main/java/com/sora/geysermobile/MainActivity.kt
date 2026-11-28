@@ -571,20 +571,15 @@ private fun AddAccountDialog(onDismiss: () -> Unit, onSaved: (Account) -> Unit) 
                 AuthKind.MICROSOFT -> TextButton(
                     enabled = !msBusy,
                     onClick = {
-                        val clientId = BuildConfig.MS_CLIENT_ID
-                        if (clientId.isBlank()) {
-                            message = "还没有配置微软应用 ID（MS_CLIENT_ID），见下方说明"
-                            return@TextButton
-                        }
                         msBusy = true
                         message = null
                         scope.launch {
                             try {
-                                val code = MicrosoftAuth.requestDeviceCode(clientId)
+                                val code = MicrosoftAuth.requestDeviceCode()
                                 deviceCode = code
                                 val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                 clipboard.setPrimaryClip(ClipData.newPlainText("code", code.userCode))
-                                val account = MicrosoftAuth.awaitAccount(clientId, code)
+                                val account = MicrosoftAuth.awaitAccount(code)
                                 onSaved(account)
                             } catch (e: Exception) {
                                 message = e.message ?: "登录失败"

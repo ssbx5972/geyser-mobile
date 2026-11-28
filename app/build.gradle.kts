@@ -21,14 +21,6 @@ android {
         ndk {
             abiFilters += "arm64-v8a"
         }
-
-        // Microsoft (正版) login needs an Azure app registration with "Allow public client flows" enabled.
-        // Put its application (client) id in gradle.properties as: msClientId=00000000-0000-0000-0000-000000000000
-        buildConfigField(
-            "String",
-            "MS_CLIENT_ID",
-            "\"${project.findProperty("msClientId") ?: System.getenv("MS_CLIENT_ID") ?: ""}\"",
-        )
     }
 
     // CI signs with a keystore from the environment so that successive builds can be installed over each other;
